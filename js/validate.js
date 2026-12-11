@@ -10,6 +10,8 @@
   'use strict';
 
   var METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
+  // Swagger 2.0 path items have no "trace" (it arrived with OpenAPI 3.0).
+  var METHODS_2 = METHODS.filter(function (m) { return m !== 'trace'; });
 
   /* Allowed fixed fields per object, straight from the OAS tables.
      "x-*" extensions are always allowed and filtered out before matching. */
@@ -24,7 +26,7 @@
     license: ['name', 'url'],
     license31: ['identifier'],
     pathItem: ['$ref', 'summary', 'description', 'servers', 'parameters'].concat(METHODS),
-    pathItem2: ['$ref', 'parameters'].concat(METHODS),
+    pathItem2: ['$ref', 'parameters'].concat(METHODS_2),
     operation3: ['tags', 'summary', 'description', 'externalDocs', 'operationId', 'parameters',
       'requestBody', 'responses', 'callbacks', 'deprecated', 'security', 'servers'],
     operation2: ['tags', 'summary', 'description', 'externalDocs', 'operationId', 'consumes',
@@ -39,15 +41,20 @@
       'allowReserved', 'schema', 'example', 'examples', 'content'],
     requestBody: ['description', 'content', 'required'],
     response3: ['description', 'headers', 'content', 'links'],
+    response32: ['summary'],
     response2: ['description', 'schema', 'headers', 'examples'],
     mediaType: ['schema', 'example', 'examples', 'encoding'],
+    mediaType32: ['itemSchema', 'prefixEncoding', 'itemEncoding'],
     exampleObj: ['summary', 'description', 'value', 'externalValue'],
+    exampleObj32: ['dataValue', 'serializedValue'],
     link: ['operationRef', 'operationId', 'parameters', 'requestBody', 'description', 'server'],
     components: ['schemas', 'responses', 'parameters', 'examples', 'requestBodies', 'headers',
       'securitySchemes', 'links', 'callbacks'],
     components31: ['pathItems'],
+    components32: ['mediaTypes'],
     securityScheme: ['type', 'description', 'name', 'in', 'scheme', 'bearerFormat', 'flows',
-      'openIdConnectUrl', 'flow', 'authorizationUrl', 'tokenUrl', 'scopes']
+      'openIdConnectUrl', 'flow', 'authorizationUrl', 'tokenUrl', 'scopes'],
+    securityScheme32: ['deprecated', 'oauth2MetadataUrl']
   };
 
   var PARAM_IN_3 = ['query', 'header', 'path', 'cookie'];
@@ -165,6 +172,7 @@
     }
     function explainPathItem(k) {
       if (!v.is2 && !v.is32 && (k === 'query' || k === 'additionalOperations')) return needs(k, '3.2+', '3.2.0');
+      if (v.is2 && k === 'trace') return fromV3(k);
       return null;
     }
     function explainOperation(k) {
@@ -211,7 +219,9 @@
     if (has(doc, 'openapi')) {
       if (typeof doc.openapi !== 'string') {
         err(['openapi'], 'should be a string (quote it, e.g. "3.0.3" — unquoted 3.0 is parsed as a number)', 'quote-value');
-      } else if (!/^3\.\d+(\.\d+)?/.test(doc.openapi)) {
+      } else if (!/^3\.\d+\.\d+$/.test(doc.openapi)) {
+        // Anchored at both ends: "3.0.3-garbage" is not a version Swagger UI
+        // (or any other tool) will recognise.
         err(['openapi'], '"' + doc.openapi + '" is not a valid OpenAPI 3 version');
       } else if (minor3 > 2) {
         warn(['openapi'], 'OpenAPI ' + doc.openapi + ' is newer than this linter fully knows — ' +
@@ -392,7 +402,7 @@
       Object.keys(examples).forEach(function (name) {
         var ex = examples[name];
         if (typeof ex === 'object' && ex !== null && typeof ex.$ref !== 'string' && isObj(ex)) {
-          checkKeys(ex, path.concat(name), KEYS.exampleObj, 'an Example Object');
+          checkKeys(ex, path.concat(name), KEYS.exampleObj.concat(v.is32 ? KEYS.exampleObj32 : []), 'an Example Object');
           if (has(ex, 'value') && has(ex, 'externalValue')) {
             err(path.concat(name), 'an example should not have both "value" and "externalValue"');
           }
@@ -405,8 +415,10 @@
       Object.keys(content).forEach(function (mime) {
         var mt = content[mime];
         var mtPath = path.concat(mime);
-        if (!expectObj(mt, mtPath, 'the "' + mime + '" media type', 'empty-media-type')) return;
-        checkKeys(mt, mtPath, KEYS.mediaType, 'a Media Type Object');
+        // Only an EMPTY value ("application/json:" with nothing under it) gets
+        // the "Add a schema" fix — a scalar or list can't take block children.
+        if (!expectObj(mt, mtPath, 'the "' + mime + '" media type', mt === null ? 'empty-media-type' : undefined)) return;
+        checkKeys(mt, mtPath, KEYS.mediaType.concat(v.is32 ? KEYS.mediaType32 : []), 'a Media Type Object');
         checkExampleExclusivity(mt, mtPath, 'a media type');
         checkSchema(mt.schema, mtPath.concat('schema'));
         checkExamplesMap(mt.examples, mtPath.concat('examples'));
@@ -419,7 +431,7 @@
       var allowed = v.is2 ? KEYS.parameter2 : KEYS.parameter3;
       checkKeys(param, path, allowed, 'a Parameter Object', explainParameter);
       if (typeof param.name !== 'string') err(path, 'a parameter requires a "name" string');
-      var ins = v.is2 ? PARAM_IN_2 : PARAM_IN_3;
+      var ins = v.is2 ? PARAM_IN_2 : PARAM_IN_3.concat(v.is32 ? ['querystring'] : []);
       if (typeof param.in !== 'string' || ins.indexOf(param.in) === -1) {
         err(path, 'a parameter requires "in" set to one of: ' + ins.join(', '));
       } else if (param.in === 'path' && param.required !== true) {
@@ -457,7 +469,8 @@
     function checkResponse(res, path) {
       if (!expectObj(res, path, 'a response')) return;
       if (typeof res.$ref === 'string') return;
-      checkKeys(res, path, v.is2 ? KEYS.response2 : KEYS.response3, 'a Response Object', explainResponse);
+      checkKeys(res, path, v.is2 ? KEYS.response2 : KEYS.response3.concat(v.is32 ? KEYS.response32 : []),
+        'a Response Object', explainResponse);
       if (!has(res, 'description')) err(path, 'a response requires a "description"', 'missing-description');
       else if (typeof res.description !== 'string') err(path.concat('description'), 'should be a string');
       if (isObj(res.headers)) {
@@ -587,7 +600,7 @@
           });
         }
       }
-      METHODS.concat(v.is32 ? ['query'] : []).forEach(function (method) {
+      (v.is2 ? METHODS_2 : METHODS.concat(v.is32 ? ['query'] : [])).forEach(function (method) {
         if (has(item, method)) checkOperation(item[method], path.concat(method), pathTemplate, shared);
       });
     }
@@ -618,7 +631,8 @@
 
     if (!v.is2 && has(doc, 'components') && expectObj(doc.components, ['components'], '"components"')) {
       var c = doc.components;
-      checkKeys(c, ['components'], KEYS.components.concat(v.is31 ? KEYS.components31 : []), 'the Components Object', explainComponents);
+      checkKeys(c, ['components'], KEYS.components.concat(v.is31 ? KEYS.components31 : [])
+        .concat(v.is32 ? KEYS.components32 : []), 'the Components Object', explainComponents);
       function eachIn(section, fn) {
         if (!isObj(c[section])) return;
         Object.keys(c[section]).forEach(function (name) {
@@ -639,7 +653,7 @@
       eachIn('securitySchemes', function (scheme, path) {
         if (!expectObj(scheme, path, 'a security scheme')) return;
         if (typeof scheme.$ref === 'string') return;
-        checkKeys(scheme, path, KEYS.securityScheme, 'a Security Scheme Object');
+        checkKeys(scheme, path, KEYS.securityScheme.concat(v.is32 ? KEYS.securityScheme32 : []), 'a Security Scheme Object');
         var types = v.is31 ? SCHEME_TYPES_3 : SCHEME_TYPES_3.slice(0, 4);
         if (typeof scheme.type !== 'string' || types.indexOf(scheme.type) === -1) {
           err(path, 'a security scheme requires "type" set to one of: ' + types.join(', '));
@@ -669,21 +683,30 @@
 
     /* ----- local $ref resolution (whole document walk) ----- */
 
+    /* true / false, or null when the pointer itself is malformed. */
     function resolvePointer(pointer) {
-      var parts = pointer.slice(2).split('/').map(function (part) {
-        return decodeURIComponent(part).replace(/~1/g, '/').replace(/~0/g, '~');
-      });
+      var parts;
+      try {
+        parts = pointer.slice(2).split('/').map(function (part) {
+          return decodeURIComponent(part).replace(/~1/g, '/').replace(/~0/g, '~');
+        });
+      } catch (e) {
+        return null; // URIError: a stray "%" — must not abort the whole lint
+      }
       var node = doc;
       for (var i = 0; i < parts.length; i++) {
         if (Array.isArray(node) && /^\d+$/.test(parts[i])) node = node[parts[i]];
         else if (isObj(node) && has(node, parts[i])) node = node[parts[i]];
         else return false;
+        if (node === undefined) return false; // array index out of bounds
       }
       return true;
     }
 
     var seenRefs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
-    function walkRefs(node, path) {
+    /* nameMap: node is a "properties"/"patternProperties" map, whose keys are
+       property names — a property literally called "$ref" is not a reference. */
+    function walkRefs(node, path, nameMap) {
       if (Array.isArray(node)) {
         node.forEach(function (item, i) { walkRefs(item, path.concat(i)); });
         return;
@@ -693,14 +716,19 @@
         if (seenRefs.has(node)) return;
         seenRefs.add(node);
       }
-      if (has(node, '$ref')) {
+      if (has(node, '$ref') && !nameMap) {
+        var resolved = typeof node.$ref === 'string' && node.$ref.slice(0, 2) === '#/' ? resolvePointer(node.$ref) : true;
         if (typeof node.$ref !== 'string') {
           err(path.concat('$ref'), '$ref should be a string');
-        } else if (node.$ref.slice(0, 2) === '#/' && !resolvePointer(node.$ref)) {
+        } else if (resolved === null) {
+          err(path.concat('$ref'), '$ref "' + node.$ref + '" is not a valid JSON pointer (bad %-escape — write "%" as "%25")');
+        } else if (!resolved) {
           err(path.concat('$ref'), '$ref "' + node.$ref + '" does not resolve — is the target defined?');
         }
       }
-      Object.keys(node).forEach(function (k) { walkRefs(node[k], path.concat(k)); });
+      Object.keys(node).forEach(function (k) {
+        walkRefs(node[k], path.concat(k), !nameMap && (k === 'properties' || k === 'patternProperties'));
+      });
     }
     walkRefs(doc, []);
 
@@ -731,13 +759,33 @@
     return lines.length;
   }
 
-  function locate(text, path) {
+  /* End of the block owned by the key at `keyLine`. A block-style key may
+     own a "compact" sequence — "- item" lines at the key's own indent
+     ("parameters:\n- name: id") — so those count as part of its block. */
+  function keyBlockEnd(lines, keyLine) {
+    var keyInd = indentOf(lines[keyLine]);
+    var end = blockEnd(lines, keyLine + 1, keyInd);
+    if (/^ *-/.test(lines[keyLine]) || !/:\s*(#.*)?$/.test(lines[keyLine])) return end;
+    if (end >= lines.length || indentOf(lines[end]) !== keyInd || lines[end].charAt(keyInd) !== '-') return end;
+    for (var i = end; i < lines.length; i++) {
+      if (isBlank(lines[i])) continue;
+      var ind = indentOf(lines[i]);
+      if (ind < keyInd || (ind === keyInd && lines[i].charAt(ind) !== '-')) return i;
+    }
+    return lines.length;
+  }
+
+  /* { line, exact }: `line` is the deepest ancestor found (good enough to
+     jump to), `exact` says whether the WHOLE path resolved. */
+  function locateInfo(text, path) {
     var lines = text.split('\n');
     var start = 0;
     var end = lines.length;
     var parentIndent = -1;
+    var compact = false; // the previous key owns a compact sequence
     var best = -1;
-    for (var s = 0; s < path.length; s++) {
+    var s;
+    for (s = 0; s < path.length; s++) {
       var seg = path[s];
       var found = -1;
       var i, line, ind;
@@ -748,7 +796,7 @@
           line = lines[i];
           if (isBlank(line)) continue;
           ind = indentOf(line);
-          if (ind <= parentIndent) break;
+          if (ind < parentIndent || (ind === parentIndent && !(compact && line.charAt(ind) === '-'))) break;
           if (line.charAt(ind) === '-' && (arrayIndent === -1 || ind === arrayIndent)) {
             arrayIndent = ind;
             count++;
@@ -756,11 +804,12 @@
           }
         }
         if (found === -1) break;
-        // Bound the search to this item: it ends at the next dash at the
-        // same indent, or where the array's block ends.
-        var itemEnd = blockEnd(lines, found + 1, arrayIndent - 1);
+        // Bound the search to this item: it ends at the next line at the
+        // dash's indent (the next dash, or the key after a compact
+        // sequence), or where the array's block ends.
+        var itemEnd = Math.min(end, blockEnd(lines, found + 1, arrayIndent - 1));
         for (i = found + 1; i < itemEnd; i++) {
-          if (!isBlank(lines[i]) && indentOf(lines[i]) === arrayIndent && lines[i].charAt(arrayIndent) === '-') {
+          if (!isBlank(lines[i]) && indentOf(lines[i]) === arrayIndent) {
             itemEnd = i;
             break;
           }
@@ -769,6 +818,7 @@
         start = found;
         end = itemEnd;
         parentIndent = arrayIndent; // keys on the dash line match via the "- " prefix
+        compact = false;
       } else {
         var re = keyRegex(seg);
         for (i = start; i < end; i++) {
@@ -783,11 +833,24 @@
         var prefix = (lines[found].match(/^( *(?:- +)?)/) || ['', ''])[1].length;
         parentIndent = prefix > indentOf(lines[found]) ? prefix - 1 : indentOf(lines[found]);
         start = found + 1;
-        end = blockEnd(lines, found + 1, indentOf(lines[found]));
+        end = keyBlockEnd(lines, found);
+        compact = end > start && blockEnd(lines, found + 1, indentOf(lines[found])) < end;
       }
     }
-    return best;
+    return { line: best, exact: s === path.length && best !== -1 };
   }
 
-  window.SduiValidate = { validate: validate, locate: locate };
+  /* Best-effort line for "jump to line" — falls back to the deepest
+     ancestor when the full path can't be found. */
+  function locate(text, path) { return locateInfo(text, path).line; }
+
+  /* The line of the full path, or -1. Text-splicing quick fixes must use
+     this: editing an ancestor's line instead would delete/patch the wrong
+     thing (e.g. "Remove foo" wiping out a whole flow-style "info:"). */
+  function locateExact(text, path) {
+    var r = locateInfo(text, path);
+    return r.exact ? r.line : -1;
+  }
+
+  window.SduiValidate = { validate: validate, locate: locate, locateExact: locateExact };
 })();

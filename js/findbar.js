@@ -39,7 +39,9 @@
       count.textContent = (current + 1) + '/' + matches.length;
     }
 
-    function search() {
+    /* jump = false re-scans without moving the selection: used while the
+       user edits with the bar open, where stored positions would go stale. */
+    function search(jump) {
       clearMarks();
       var q = input.value;
       if (!q) return;
@@ -53,6 +55,10 @@
       if (!matches.length) {
         count.textContent = '0 results';
         count.classList.add('none');
+        return;
+      }
+      if (jump === false) {
+        count.textContent = matches.length + ' results';
         return;
       }
       // Start from the first match at or after the cursor.
@@ -81,6 +87,12 @@
       cm.focus();
     }
 
+    cm.on('change', function () {
+      if (bar.hidden || !input.value) return;
+      clearTimeout(timer);
+      timer = setTimeout(function () { search(false); }, 200);
+    });
+
     input.addEventListener('input', function () {
       clearTimeout(timer);
       timer = setTimeout(search, 120);
@@ -88,7 +100,15 @@
     input.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') {
         e.preventDefault();
-        goTo(current + (e.shiftKey ? -1 : 1));
+        // After an edit-triggered re-scan nothing is current yet.
+        if (current === -1 && matches.length) {
+          var here = cm.getCursor('from');
+          var k = 0;
+          while (k < matches.length && !posLE(here, matches[k].from)) k++;
+          goTo(e.shiftKey ? k - 1 : k);
+        } else {
+          goTo(current + (e.shiftKey ? -1 : 1));
+        }
       } else if (e.key === 'Escape') {
         e.preventDefault();
         close();

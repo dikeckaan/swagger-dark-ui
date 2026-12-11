@@ -246,7 +246,7 @@
       '  </div>' +
       '  <div class="g-body">' +
       '    <nav class="g-nav" aria-label="Guide sections">' + nav + '</nav>' +
-      '    <div class="g-content">' + body + '</div>' +
+      '    <div class="g-content" tabindex="-1">' + body + '</div>' +
       '  </div>' +
       '</div>';
     document.body.appendChild(overlay);

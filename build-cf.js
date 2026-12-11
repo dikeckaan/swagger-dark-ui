@@ -570,12 +570,15 @@ writeDist('editor/index.html', '<!DOCTYPE html>\n<html lang="en">\n<head>\n' +
 // root scope. This replacement worker cleans those clients up: it drops the
 // old caches, unregisters itself and reloads, so visitors get the landing
 // page instead of a cached copy of the app.
+// Caches are shared by every worker on the origin, so only the legacy root
+// caches (sdui-v1..v3) are dropped — the live /app/ worker's current cache
+// (sdui-v4 and later, see sw.js) must survive.
 writeDist('sw.js',
   "'use strict';\n" +
   "self.addEventListener('install', function () { self.skipWaiting(); });\n" +
   "self.addEventListener('activate', function (event) {\n" +
   '  event.waitUntil(caches.keys().then(function (keys) {\n' +
-  "    return Promise.all(keys.filter(function (k) { return k.indexOf('sdui-') === 0; })\n" +
+  "    return Promise.all(keys.filter(function (k) { return /^sdui-v[123]$/.test(k); })\n" +
   '      .map(function (k) { return caches.delete(k); }));\n' +
   '  }).then(function () {\n' +
   '    return self.registration.unregister();\n' +

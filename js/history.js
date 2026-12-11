@@ -63,6 +63,29 @@
     return s ? LZString.decompressFromUTF16(s.z) : null;
   }
 
+  /* Frees storage for the documents themselves: drops the oldest quarter
+     of all snapshots (at least one). Returns false when there is nothing
+     left to drop. */
+  function makeRoom() {
+    var all = loadAll();
+    var snaps = [];
+    Object.keys(all).forEach(function (id) {
+      (all[id] || []).forEach(function (s) { snaps.push({ id: id, t: s.t }); });
+    });
+    if (!snaps.length) return false;
+    snaps.sort(function (a, b) { return a.t - b.t; });
+    var drop = snaps.slice(0, Math.max(1, Math.ceil(snaps.length / 4)));
+    drop.forEach(function (d) {
+      all[d.id] = all[d.id].filter(function (s) { return s.t !== d.t; });
+      if (!all[d.id].length) delete all[d.id];
+    });
+    try {
+      if (Object.keys(all).length) localStorage.setItem(STORE_KEY, JSON.stringify(all));
+      else localStorage.removeItem(STORE_KEY);
+    } catch (e) { /* still full; the caller tries again or gives up */ }
+    return true;
+  }
+
   /* Drop history of deleted docs. */
   function prune(existingIds) {
     var all = loadAll();
@@ -131,7 +154,10 @@
     var today = new Date();
     var sameDay = d.toDateString() === today.toDateString();
     var hm = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
-    return sameDay ? hm : d.toISOString().slice(0, 10) + ' ' + hm;
+    // Local date, like the time next to it (toISOString would be UTC and
+    // show the wrong day around midnight).
+    var ymd = d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    return sameDay ? hm : ymd + ' ' + hm;
   }
 
   function showDiffModal(entries, title) {
@@ -259,5 +285,5 @@
     });
   }
 
-  window.SduiHistory = { init: init, record: record, list: list, get: get, prune: prune, diff: diff };
+  window.SduiHistory = { init: init, record: record, list: list, get: get, prune: prune, makeRoom: makeRoom, diff: diff };
 })();

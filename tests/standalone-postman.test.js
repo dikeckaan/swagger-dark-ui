@@ -17,9 +17,12 @@ test('standalone HTML contains the Postman environment wizard', () => {
     assert.match(html, /No environment — direct URLs/);
     assert.match(html, /Use variables from collection/);
     assert.match(html, /Separate Postman environment/);
-    assert.match(html, /pm\\.environment/);
-    assert.match(html, /pm\\.collectionVariables/);
-    assert.doesNotMatch(html, /<script src="js\\/export\\.js"/);
+    assert.match(html, /pm\.environment/);
+    assert.match(html, /pm\.collectionVariables/);
+    assert.doesNotMatch(html, /<script src="js\/export\.js"/);
+    // The JMeter wizard is inlined too, not left as an external script.
+    assert.match(html, /window\.SduiJMeter = /);
+    assert.doesNotMatch(html, /<script src="js\/jmeter\.js"/);
   } finally {
     fs.rmSync(output, { force: true });
   }

@@ -86,9 +86,20 @@ if (html.indexOf('FILES = ') === -1) {
   throw new Error('failed to inject the fetch shim before the app scripts');
 }
 
-const stamp = (process.env.GITHUB_SHA || 'local').slice(0, 12);
+// Reproducible: the stamp names the commit and its time, not the moment of
+// the build — the GitHub Pages and Cloudflare deploys build separately and
+// must still publish byte-identical files.
+const { execFileSync } = require('child_process');
+const git = args => {
+  try { return execFileSync('git', args, { cwd: __dirname, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
+  catch (e) { return ''; }
+};
+const stamp = (process.env.GITHUB_SHA || git(['rev-parse', 'HEAD']) || 'local').slice(0, 12);
+const when = process.env.SOURCE_DATE_EPOCH
+  ? new Date(Number(process.env.SOURCE_DATE_EPOCH) * 1000).toISOString()
+  : (git(['show', '-s', '--format=%cI', 'HEAD']) || new Date().toISOString());
 html = html.replace('</title>', ' (standalone)</title>');
-html += '<!-- standalone build ' + stamp + ' ' + new Date().toISOString() + ' -->\n';
+html += '<!-- standalone build ' + stamp + ' ' + when + ' -->\n';
 
 fs.writeFileSync(OUT, html);
 console.log('standalone.html written:', (fs.statSync(OUT).size / 1024 / 1024).toFixed(2), 'MB');

@@ -219,8 +219,13 @@
     if (vm) {
       var word = vm[3];
       var effIndent = vm[1].length;
+      // vm[1] is "<indent>- " on a list item's first line: cut the stack at
+      // the DASH column (so an earlier item's "[]" is popped) and push this
+      // item's own "[]" — otherwise the first item has no "[]" at all.
+      var dashM = vm[1].match(/-\s+$/);
+      if (dashM) effIndent -= dashM[0].length;
       var stack = stackAt(cm, cur.line, effIndent);
-      if (/^-\s+/.test(vm[1])) stack.push('[]');
+      if (dashM) stack.push('[]');
       var options = valuesFor(vm[2], stack, parsedDoc());
       if (!options || !options.length) return null;
       var lower = word.toLowerCase().replace(/^['"]/, '');

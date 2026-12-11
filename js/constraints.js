@@ -10,6 +10,7 @@
 
   var U = null; // SduiSnippets.util, bound lazily so script order doesn't matter
   function util() { return U || (U = window.SduiSnippets && window.SduiSnippets.util); }
+  function has(obj, k) { return Object.prototype.hasOwnProperty.call(obj, k); }
 
   /* ----- constraint catalog -----
      types: which declared schema types the keyword makes sense for
@@ -23,8 +24,10 @@
     { key: 'enum', items: ['value1', 'value2'], types: ['string', 'integer', 'number'] },
     { key: 'minimum', v: '0', types: ['integer', 'number'] },
     { key: 'maximum', v: '100', types: ['integer', 'number'] },
-    { key: 'exclusiveMinimum', v: '0', types: ['integer', 'number'] },
-    { key: 'exclusiveMaximum', v: '100', types: ['integer', 'number'] },
+    // 3.1+: the exclusive bound itself. 3.0/2.0: a boolean flag on the
+    // paired minimum/maximum (`legacy`; see optionsFor and plan below).
+    { key: 'exclusiveMinimum', v: '0', types: ['integer', 'number'], legacy: 'minimum' },
+    { key: 'exclusiveMaximum', v: '100', types: ['integer', 'number'], legacy: 'maximum' },
     { key: 'multipleOf', v: '1', types: ['integer', 'number'] },
     { key: 'minItems', v: '1', types: ['array'] },
     { key: 'maxItems', v: '10', types: ['array'] },
@@ -67,14 +70,32 @@
     return { line: entry.line, indent: entry.indent, end: util().blockEnd(lines, entry.line + 1, entry.indent) };
   }
 
+  /* A block whose own line is a list item's dash line ("- name: q"): its
+     keys start on that line, two columns right of the dash. */
+  function isDashBlock(lines, block) {
+    var l = lines[block.line] || '';
+    return util().indentOf(l) === block.indent && /^ *-(\s|$)/.test(l);
+  }
+
+  /* Column of the block's direct child keys. */
+  function childColOf(lines, block) {
+    var dash = isDashBlock(lines, block) && (lines[block.line].match(/^ *- +(?=\S)/) || [])[0];
+    return dash ? dash.length : util().childIndent(lines, block.line, block.end);
+  }
+
+  /* Find `key` as a DIRECT child of the block — never a nested occurrence
+     (a sub-schema's own "required:", a parameter schema's "required: [a]"). */
   function findChildLine(lines, block, key) {
     var esc = String(key).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    var re = new RegExp('^(?:- +)?["\']?' + esc + '["\']?\\s*:');
-    for (var i = block.line + (lines[block.line] && /^\s*-/.test(lines[block.line]) ? 0 : 1); i < block.end; i++) {
+    var re = new RegExp('^["\']?' + esc + '["\']?\\s*:');
+    var dash = isDashBlock(lines, block);
+    var col = childColOf(lines, block);
+    if (dash && re.test(lines[block.line].replace(/^ *- */, ''))) return block.line;
+    for (var i = block.line + 1; i < block.end; i++) {
       if (util().isBlank(lines[i])) continue;
       var ind = util().indentOf(lines[i]);
-      if (i > block.line && ind <= block.indent) break;
-      if (re.test(lines[i].slice(ind))) return i;
+      if (ind <= block.indent) break;
+      if (ind === col && re.test(lines[i].slice(ind))) return i;
     }
     return -1;
   }
@@ -145,10 +166,23 @@
     return best;
   }
 
+  /* Swagger 2.0 / OpenAPI 3.0 — where exclusiveMinimum/Maximum are booleans.
+     Read from the text so plan() needs no parsed document. */
+  function isPre31(lines) {
+    if (util().findTopKey(lines, 'swagger') !== -1) return true;
+    var at = util().findTopKey(lines, 'openapi');
+    // An unquoted "openapi: 3.0" parses as the number 3, which the linter
+    // treats with the permissive 3.1 rules — so only "3.0.x" / '3.0' count.
+    return at !== -1 && /:\s*(["']3\.0(\D|$)|3\.0\.)/.test(lines[at]);
+  }
+
   /* Menu entries applicable to the detected target. */
   function optionsFor(ctx, doc) {
     var is30 = doc && typeof doc.openapi === 'string' && /^3\.0/.test(doc.openapi);
+    var pre31 = is30 || (doc && has(doc, 'swagger'));
     return CATALOG.filter(function (c) {
+      // Pre-3.1 the boolean flag means nothing without its minimum/maximum.
+      if (c.legacy && pre31 && ctx.present[c.legacy] === undefined) return false;
       if (c.special === 'required') {
         if (ctx.kind === 'schemaRoot') return false;   // means "list of required props" there
         return !ctx.requiredAlready;
@@ -171,6 +205,12 @@
     if (!item) return { error: 'unknown constraint' };
 
     if (item.special === 'required') return planRequired(lines, ctx);
+    if (item.legacy && isPre31(lines)) {
+      if (!ctx.present || ctx.present[item.legacy] === undefined) {
+        return { error: 'in this OpenAPI/Swagger version ' + item.key + ' is a flag on "' + item.legacy + '" — add ' + item.legacy + ' first' };
+      }
+      item = { key: item.key, v: 'true' };
+    }
 
     var block = ctx.schemaBlock;
     var edits = [];
@@ -259,10 +299,15 @@
         message: '"' + ctx.name + '" added to required'
       };
     }
-    // No "required" list yet — create it right above "properties".
+    // No "required" list yet — create it right above "properties". When
+    // "properties" sits on a list item's dash line ("- properties:" under
+    // allOf), "above" would be outside the item: go after its block instead.
     var propsLn = findChildLine(lines, parent, 'properties');
-    var indent2 = util().childIndent(lines, parent.line, parent.end);
-    var at2 = propsLn !== -1 ? propsLn : util().appendAt(lines, parent.line + 1, parent.end);
+    var indent2 = childColOf(lines, parent);
+    var at2 = propsLn === -1 ? util().appendAt(lines, parent.line + 1, parent.end)
+      : (propsLn === parent.line && isDashBlock(lines, parent)
+        ? util().appendAt(lines, propsLn + 1, util().blockEnd(lines, propsLn + 1, indent2))
+        : propsLn);
     return {
       edits: [],
       insertions: [{ at: at2, lines: [util().pad(indent2) + 'required:', util().pad(indent2 + 2) + '- ' + ctx.name] }],

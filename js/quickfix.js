@@ -8,7 +8,9 @@
   'use strict';
 
   function U() { return window.SduiSnippets.util; }
-  function locate(text, path) { return window.SduiValidate.locate(text, path); }
+  // Exact only: a partial match is the nearest ANCESTOR's line, and editing
+  // that line would hit the wrong node (see SduiValidate.locateExact).
+  function locate(text, path) { return window.SduiValidate.locateExact(text, path); }
 
   function lineOps(text) {
     var lines = text.split('\n');
@@ -60,6 +62,15 @@
     return lines.join('\n');
   }
 
+  /* A fix that adds block children under the key at `line` — or none when
+     that key holds a flow mapping ("info: {version: '1'}") or a scalar,
+     where indented children would be a YAML error. */
+  function childFix(text, line, label, content) {
+    if (line === -1) return null;
+    if (U().sectionValue(text.split('\n')[line]) === 'flow') return null;
+    return { label: label, apply: function () { return insertChild(text, line, content); } };
+  }
+
   function guessScheme(name) {
     if (/basic/i.test(name)) return name + ':\n  type: http\n  scheme: basic\n';
     if (/oauth/i.test(name)) {
@@ -68,6 +79,18 @@
     }
     if (/key/i.test(name)) return name + ':\n  type: apiKey\n  in: header\n  name: X-API-Key\n';
     return name + ':\n  type: http\n  scheme: bearer\n  bearerFormat: JWT\n';
+  }
+
+  /* Swagger 2.0 has only basic / apiKey / oauth2 (with a single "flow");
+     a bearer token is conventionally an apiKey in the Authorization header. */
+  function guessScheme2(name) {
+    if (/basic/i.test(name)) return name + ':\n  type: basic\n';
+    if (/oauth/i.test(name)) {
+      return name + ':\n  type: oauth2\n  flow: application\n' +
+        '  tokenUrl: https://auth.example.com/oauth/token\n  scopes:\n    read: Read access\n';
+    }
+    if (/key/i.test(name)) return name + ':\n  type: apiKey\n  in: header\n  name: X-API-Key\n';
+    return name + ':\n  type: apiKey\n  in: header\n  name: Authorization\n';
   }
 
   var FIXES = {
@@ -135,7 +158,8 @@
         label: 'Quote the value',
         apply: function () {
           var ops = lineOps(text);
-          ops.lines[line] = ops.lines[line].replace(/:\s*([^#'"].*?)\s*$/, ": '$1'");
+          // A trailing " # comment" stays outside the quotes.
+          ops.lines[line] = ops.lines[line].replace(/:\s*([^#'"\s].*?)(\s+#.*)?\s*$/, ": '$1'$2");
           return ops.done();
         }
       };
@@ -155,28 +179,26 @@
     },
 
     'missing-title': function (issue, text) {
-      var line = locate(text, ['info']);
-      if (line === -1) return null;
-      return { label: 'Add a title', apply: function () { return insertChild(text, line, 'title: My API\n'); } };
+      return childFix(text, locate(text, ['info']), 'Add a title', 'title: My API\n');
     },
 
     'missing-version': function (issue, text) {
-      var line = locate(text, ['info']);
-      if (line === -1) return null;
-      return { label: 'Add a version', apply: function () { return insertChild(text, line, "version: '1.0.0'\n"); } };
+      return childFix(text, locate(text, ['info']), 'Add a version', "version: '1.0.0'\n");
     },
 
     'security-undefined': function (issue, text) {
       var name = issue.data && issue.data.name;
       if (!name || !/^[\w.-]+$/.test(name)) return null;
+      // Swagger 2.0 declares schemes under a root "securityDefinitions".
+      var is2 = U().findTopKey(text.split('\n'), 'swagger') !== -1;
       return {
         label: 'Create scheme "' + name + '"',
         apply: function () {
           var lines = text.split('\n');
-          var spot = U().ensureChain(lines, ['components', 'securitySchemes']);
+          var spot = U().ensureChain(lines, is2 ? ['securityDefinitions'] : ['components', 'securitySchemes']);
           if (spot.error) return text;
           (spot.edits || []).forEach(function (e) { lines[e.at] = e.text; });
-          var insert = spot.header.concat(U().reindent(guessScheme(name), spot.indent));
+          var insert = spot.header.concat(U().reindent(is2 ? guessScheme2(name) : guessScheme(name), spot.indent));
           Array.prototype.splice.apply(lines, [spot.at, 0].concat(insert));
           return lines.join('\n');
         }
@@ -184,12 +206,7 @@
     },
 
     'missing-description': function (issue, text) {
-      var line = locate(text, issue.path);
-      if (line === -1) return null;
-      return {
-        label: 'Add a description',
-        apply: function () { return insertChild(text, line, 'description: OK\n'); }
-      };
+      return childFix(text, locate(text, issue.path), 'Add a description', 'description: OK\n');
     },
 
     'path-param-required': function (issue, text) {
@@ -220,6 +237,27 @@
       var key = issue.data && issue.data.key;
       var line = locate(text, issue.path);
       if (line === -1 || !key) return null;
+      var lines0 = text.split('\n');
+      var dash = (lines0[line].match(/^ *- +/) || [''])[0];
+      if (dash) {
+        // "- key: v" — the dash belongs to the list ITEM, not to this key:
+        // drop the key (and its children, right of the key's column) and
+        // move the item's next key up onto the dash line.
+        var keyCol = dash.length;
+        var kEnd = U().blockEnd(lines0, line + 1, keyCol);
+        var next = kEnd;
+        while (next < lines0.length && U().isBlank(lines0[next])) next++;
+        if (next >= lines0.length || U().indentOf(lines0[next]) !== keyCol) return null; // the item's only key
+        return {
+          label: 'Remove "' + key + '"',
+          apply: function () {
+            var lines = text.split('\n');
+            lines[next] = dash + lines[next].slice(keyCol);
+            lines.splice(line, next - line);
+            return lines.join('\n');
+          }
+        };
+      }
       return {
         label: 'Remove "' + key + '"',
         apply: function () {
@@ -232,14 +270,7 @@
     },
 
     'missing-responses': function (issue, text) {
-      var line = locate(text, issue.path);
-      if (line === -1) return null;
-      return {
-        label: 'Add responses',
-        apply: function () {
-          return insertChild(text, line, "responses:\n  '200':\n    description: OK\n");
-        }
-      };
+      return childFix(text, locate(text, issue.path), 'Add responses', "responses:\n  '200':\n    description: OK\n");
     },
 
     'path-no-slash': function (issue, text) {
@@ -256,14 +287,7 @@
     },
 
     'empty-media-type': function (issue, text) {
-      var line = locate(text, issue.path);
-      if (line === -1) return null;
-      return {
-        label: 'Add a schema',
-        apply: function () {
-          return insertChild(text, line, 'schema:\n  type: object\n');
-        }
-      };
+      return childFix(text, locate(text, issue.path), 'Add a schema', 'schema:\n  type: object\n');
     },
 
     'example-conflict': function (issue, text) {
@@ -286,6 +310,10 @@
   function fixFor(issue, text) {
     var make = issue.code && FIXES[issue.code];
     if (!make) return null;
+    // The fixes splice YAML block-style lines; in a JSON document they would
+    // leave stray commas/braces ("},") behind, so offer none there.
+    var first = String(text).replace(/^[\s\uFEFF]+/, '').charAt(0);
+    if (first === '{' || first === '[') return null;
     try { return make(issue, text); } catch (e) { return null; }
   }
 

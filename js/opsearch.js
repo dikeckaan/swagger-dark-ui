@@ -17,7 +17,9 @@
     var node = doc;
     var parts = ref.slice(2).split('/');
     for (var i = 0; i < parts.length; i++) {
-      var key = decodeURIComponent(parts[i]).replace(/~1/g, '/').replace(/~0/g, '~');
+      var key = parts[i];
+      try { key = decodeURIComponent(key); } catch (e) { return null; } // stray "%"
+      key = key.replace(/~1/g, '/').replace(/~0/g, '~');
       if (!node || typeof node !== 'object') return null;
       node = node[key];
     }
@@ -67,8 +69,12 @@
       METHODS.forEach(function (m) {
         var op = item[m];
         if (!isObj(op)) return;
-        var words = [p, m, op.operationId, op.summary, op.description, (op.tags || []).join(' ')];
-        (item.parameters || []).concat(op.parameters || []).forEach(function (prm) {
+        // A document being typed is often wrong in shape (tags: pets, a
+        // parameters map); the index skips what it cannot read.
+        var words = [p, m, op.operationId, op.summary, op.description,
+          Array.isArray(op.tags) ? op.tags.join(' ') : op.tags];
+        var arr = function (v) { return Array.isArray(v) ? v : []; };
+        arr(item.parameters).concat(arr(op.parameters)).forEach(function (prm) {
           if (!isObj(prm)) return;
           if (prm.$ref) prm = resolvePointer(doc, prm.$ref) || {};
           words.push(prm.name, prm.in, prm.description);
@@ -90,10 +96,12 @@
             contentWords(doc, res.content, words);
           });
         }
-        (op.security || []).forEach(function (req) {
+        arr(op.security).forEach(function (req) {
           if (isObj(req)) Object.keys(req).forEach(function (n) { words.push(n); });
         });
-        index[m + ' ' + p] = words.filter(Boolean).join(' ').toLowerCase();
+        index[m + ' ' + p] = words.filter(function (w) {
+          return typeof w === 'string' || typeof w === 'number';
+        }).join(' ').toLowerCase();
       });
     });
     return index;
@@ -171,7 +179,7 @@
   }
 
   function setSpec(doc) {
-    state.index = buildIndex(doc);
+    try { state.index = buildIndex(doc); } catch (e) { state.index = {}; }
     if (state.query) scheduleApply();
   }
 

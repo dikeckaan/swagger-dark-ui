@@ -93,6 +93,32 @@
     };
   }
 
+  /* An absolute URL split the way an HTTP sampler wants it. The port is
+     always spelled out: a sampler that leaves it empty inherits the port of
+     the HTTP Request Defaults (the target's), so a call to another host
+     would go to the wrong port — https://auth.example.com from a plan aimed
+     at http://localhost:8080 would dial auth.example.com:8080. The query
+     string stays with the path. */
+  function absUrl(url) {
+    var m = String(url || '').trim().match(/^(https?):\/\/([^/:?#\s]+)(?::(\d+))?([^#\s]*)/i);
+    if (!m) return null;
+    var protocol = m[1].toLowerCase();
+    var rest = m[4] || '';
+    return {
+      protocol: protocol,
+      host: m[2],
+      port: m[3] || (protocol === 'https' ? '443' : '80'),
+      path: rest.charAt(0) === '/' ? rest : '/' + rest
+    };
+  }
+
+  /* A whole number of at least min — thread counts, loop counts and timer
+     group sizes are parsed as integers by JMeter, and "2.5" aborts the run. */
+  function whole(value, min) {
+    var n = Math.round(Number(value));
+    return isNaN(n) || n < min ? min : n;
+  }
+
   function authOf(doc) {
     var schemes = doc.components && doc.components.securitySchemes;
     var req = Array.isArray(doc.security) && doc.security.length ? doc.security[0] : null;
@@ -335,8 +361,8 @@
      it will actually call. */
   function resolvedPath(req, basePath) {
     if (req.url) {
-      var m = String(req.url).match(/^https?:\/\/[^/]+(\/[^?#]*)?/i);
-      return m ? (m[1] || '/') : req.url;
+      var abs = absUrl(req.url);
+      return abs ? abs.path : req.url;
     }
     var path = req.path.replace(/\{([^}]+)\}/g, function (match, name) {
       var hit = null;
@@ -346,10 +372,16 @@
     return (basePath || '') + path;
   }
 
-  function sampler(w, req, basePath, name) {
-    el(w, 'HTTPSamplerProxy', 'HttpTestSampleGui', 'HTTPSamplerProxy', name || req.label, true);
+  function sampler(w, req, basePath, auth) {
+    el(w, 'HTTPSamplerProxy', 'HttpTestSampleGui', 'HTTPSamplerProxy', req.label, true);
     var path = resolvedPath(req, basePath);
     var headers = req.headers.slice();
+    // The credential rides on each API request rather than on the whole
+    // plan, so the token call itself never carries a stale or placeholder
+    // Authorization header (some token endpoints reject one).
+    if (auth && !headers.some(function (h) { return h.name.toLowerCase() === auth.name.toLowerCase(); })) {
+      headers.push(auth);
+    }
     var raw = null;
     var args = req.query.slice();
     var multipart = false;
@@ -368,7 +400,7 @@
         // A raw body takes the argument list over, so query values move into
         // the path.
         if (args.length) {
-          path += '?' + args.map(function (q) {
+          path += (path.indexOf('?') === -1 ? '?' : '&') + args.map(function (q) {
             return encodeURIComponent(q.name) + '=' + encodeURIComponent(q.value);
           }).join('&');
           args = [];
@@ -379,10 +411,10 @@
     httpArgs(w, args, raw);
     // An absolute URL names its own host, which is how one plan can drive two
     // different APIs at once; everything else inherits the HTTP defaults.
-    var abs = req.url ? String(req.url).match(/^(https?):\/\/([^/:?#]+)(?::(\d+))?/i) : null;
-    w.sp('HTTPSampler.domain', abs ? abs[2] : '');
-    w.sp('HTTPSampler.port', abs ? (abs[3] || '') : '');
-    w.sp('HTTPSampler.protocol', abs ? abs[1].toLowerCase() : '');
+    var abs = req.url ? absUrl(req.url) : null;
+    w.sp('HTTPSampler.domain', abs ? abs.host : '');
+    w.sp('HTTPSampler.port', abs ? abs.port : '');
+    w.sp('HTTPSampler.protocol', abs ? abs.protocol : '');
     w.sp('HTTPSampler.contentEncoding', '');
     w.sp('HTTPSampler.path', path);
     w.sp('HTTPSampler.method', req.method);
@@ -417,13 +449,20 @@
     return '^(' + parts.join('|') + ')$';
   }
 
-  function responseAssertion(w, checks) {
+  /* The codes the pattern lets through, as a reader would list them. */
+  function passCodes(checks) {
     var names = ['2xx'];
     if (checks.allow3xx) names.push('3xx');
-    if (checks.allow429) names.push('429 = rate limited');
-    if (checks.extraCodes) names.push(checks.extraCodes);
+    if (checks.allow429) names.push('429');
+    String(checks.extraCodes || '').split(/[\s,]+/).forEach(function (c) {
+      if (/^\d{3}$/.test(c) && names.indexOf(c) === -1) names.push(c);
+    });
+    return names.join(', ');
+  }
+
+  function responseAssertion(w, checks) {
     el(w, 'ResponseAssertion', 'AssertionGui', 'ResponseAssertion',
-      'Pass on ' + names.join(', '), true);
+      'Pass on ' + passCodes(checks).replace('429', '429 = rate limited'), true);
     w.open('<collectionProp name="Asserion.test_strings">');
     w.sp('0', codePattern(checks));
     w.close('</collectionProp>');
@@ -483,13 +522,12 @@
     var form = /x-www-form-urlencoded/.test(login.contentType);
     if (!form) w.bp('HTTPSampler.postBodyRaw', true);
     httpArgs(w, form ? formArgs(login.body) : [], form ? null : login.body);
-    var abs = /^https?:\/\//i.test(url)
-      ? url.match(/^(https?):\/\/([^/:?#]+)(?::(\d+))?([^#]*)/i) : null;
-    w.sp('HTTPSampler.domain', abs ? abs[2] : '');
-    w.sp('HTTPSampler.port', abs ? (abs[3] || '') : '');
-    w.sp('HTTPSampler.protocol', abs ? abs[1].toLowerCase() : '');
+    var abs = absUrl(url);
+    w.sp('HTTPSampler.domain', abs ? abs.host : '');
+    w.sp('HTTPSampler.port', abs ? abs.port : '');
+    w.sp('HTTPSampler.protocol', abs ? abs.protocol : '');
     w.sp('HTTPSampler.contentEncoding', '');
-    w.sp('HTTPSampler.path', abs ? (abs[4] || '/') : url);
+    w.sp('HTTPSampler.path', abs ? abs.path : url);
     w.sp('HTTPSampler.method', login.method);
     w.bp('HTTPSampler.follow_redirects', true);
     w.bp('HTTPSampler.auto_redirects', false);
@@ -522,7 +560,9 @@
       '// A variable belongs to one thread; a property is what all of them read.\n' +
       'props.put("sduiToken", vars.get("sduiToken"));\n' +
       'props.put("sduiTokenAt", String.valueOf(System.currentTimeMillis()));\n' +
-      'log.info("token acquired: " + vars.get("sduiToken"));');
+      '// The token itself stays out of jmeter.log — it is a live credential.\n' +
+      'String t = vars.get("sduiToken");\n' +
+      'log.info("token acquired (" + (t == null ? 0 : t.length()) + " chars)");');
     w.close('</BeanShellPostProcessor>');
     w.leaf();
     w.close('</hashTree>');
@@ -672,7 +712,7 @@
   function summarize(cfg) {
     var parts = [describeLoad(cfg) + ' against ' + describeRequests(cfg) + '.'];
     parts.push(describeAuth(cfg));
-    if (cfg.think.delay || cfg.think.range) {
+    if (cfg.mode !== 'spike' && (cfg.think.delay || cfg.think.range)) {
       parts.push('Each thread waits ' + cfg.think.delay +
         (cfg.think.range ? '–' + (cfg.think.delay + cfg.think.range) : '') + ' ms between requests.');
     }
@@ -707,12 +747,14 @@
     if (a.kind === 'none') return null;
     if (a.kind === 'csv') return { name: a.header, value: a.prefix + '${' + a.csv.variable + '}' };
     if (a.kind === 'static') {
-      return { name: a.header, value: a.prefix + '${__P(token,' + (a.value || 'PASTE_YOUR_TOKEN') + ')}' };
+      // The pasted value lives in a plan variable: inside __P() a comma
+      // would split the arguments and a ")" cannot be escaped at all.
+      return { name: a.header, value: a.prefix + '${__P(token,${sduiPastedToken})}' };
     }
     return { name: a.header, value: a.prefix + '${__P(sduiToken,NO_TOKEN)}' };
   }
 
-  function throughputController(w, req, percent, basePath) {
+  function throughputController(w, req, percent, basePath, auth) {
     el(w, 'ThroughputController', 'ThroughputControllerGui', 'ThroughputController',
       percent + '% — ' + req.label, true);
     // style 1 = percent of executions, shared across all threads.
@@ -722,23 +764,39 @@
     w.sp('ThroughputController.percentThroughput', String(percent));
     w.close('</ThroughputController>');
     w.open('<hashTree>');
-    sampler(w, req, basePath);
+    sampler(w, req, basePath, auth);
     w.close('</hashTree>');
   }
 
   /* Everything that hangs under a thread group. Identical for every step of a
      ramp, so the steps differ only in their rate and start delay. */
+  /* The starting gate of a burst: a zero-length Flow Control Action with the
+     Synchronizing Timer as its own child. Scoped to the whole thread group the
+     timer would wait at every sampler for all threads — and a sampler that
+     only some threads reach (a share in a weighted mix, a token refresh in a
+     critical section) would stall each burst for the full timeout instead. */
+  function syncPoint(w, cfg) {
+    var burst = whole(cfg.spike.burst, 1);
+    el(w, 'TestAction', 'TestActionGui', 'TestAction',
+      'Release all ' + burst + ' threads together', true);
+    w.ip('ActionProcessor.action', 1);
+    w.ip('ActionProcessor.target', 0);
+    w.sp('ActionProcessor.duration', '0');
+    w.close('</TestAction>');
+    w.open('<hashTree>');
+    // Every thread waits at the timer and they are released together — that
+    // is the burst a spike arrest is meant to cut off.
+    el(w, 'SyncTimer', 'TestBeanGUI', 'SyncTimer', 'Wait for all ' + burst + ' threads', true);
+    w.ip('groupSize', burst);
+    w.lp('timeoutInMs', 60000);
+    w.close('</SyncTimer>');
+    w.leaf();
+    w.close('</hashTree>');
+  }
+
   function loadBody(w, cfg, rpm) {
-    if (cfg.mode === 'spike') {
-      // Every thread waits at the timer and they are released together — that
-      // is the burst a spike arrest is meant to cut off.
-      el(w, 'SyncTimer', 'TestBeanGUI', 'SyncTimer',
-        'Release all ' + cfg.spike.burst + ' requests together', true);
-      w.ip('groupSize', cfg.spike.burst);
-      w.lp('timeoutInMs', 60000);
-      w.close('</SyncTimer>');
-      w.leaf();
-    } else {
+    var spike = cfg.mode === 'spike';
+    if (!spike) {
       el(w, 'ConstantThroughputTimer', 'TestBeanGUI', 'ConstantThroughputTimer',
         'Hold the rate at ' + rpm + ' requests per minute', true);
       // 2 = the rate applies to all active threads in this thread group.
@@ -748,7 +806,9 @@
       w.leaf();
     }
 
-    if (cfg.think.delay || cfg.think.range) {
+    // The wizard hides think time for a spike (it would spread the burst out),
+    // so a value left over from another mode must not reach the plan either.
+    if (!spike && (cfg.think.delay || cfg.think.range)) {
       el(w, 'UniformRandomTimer', 'UniformRandomTimerGui', 'UniformRandomTimer',
         'Think time ' + cfg.think.delay + '–' + (cfg.think.delay + cfg.think.range) + ' ms', true);
       w.sp('ConstantTimer.delay', String(cfg.think.delay));
@@ -765,13 +825,17 @@
       else if (cfg.auth.refresh === 'iteration') tokenRequest(w, cfg);
     }
 
+    // After any token call, so a refresh never holds the gate shut.
+    if (spike) syncPoint(w, cfg);
+
     var active = activeRequests(cfg);
     var percents = weightsOf(cfg);
+    var auth = authHeader(cfg);
     active.forEach(function (req, i) {
       if (cfg.mix === 'weighted' && active.length > 1) {
-        throughputController(w, req, percents[i], cfg.target.basePath);
+        throughputController(w, req, percents[i], cfg.target.basePath, auth);
       } else {
-        sampler(w, req, cfg.target.basePath);
+        sampler(w, req, cfg.target.basePath, auth);
       }
     });
 
@@ -814,7 +878,7 @@
     var knobs = ['  -Jhost=' + srv.host + ' -Jport=' + srv.port + ' -Jprotocol=' + srv.protocol];
     if (cfg.mode === 'quota') {
       knobs.push('  -Jrpm=' + cfg.quota.rpm + ' -Jduration=' + Math.round(cfg.quota.minutes * 60) +
-        ' -Jusers=' + cfg.quota.users);
+        ' -Jusers=' + whole(cfg.quota.users, 1));
     }
     if (cfg.auth.kind === 'static') knobs.push('  -Jtoken=YOUR_TOKEN');
 
@@ -833,7 +897,7 @@
       'Overrides that need no editing:',
       knobs.join('\n'),
       '',
-      '2xx' + (cfg.checks.allow429 ? ' and 429' : '') + ' count as a pass, so a throttled request is a',
+      passCodes(cfg.checks) + ' count as a pass, so a throttled request is a',
       'result rather than an error; anything else fails the assertion.'
     ].filter(function (l) { return l !== null && l !== undefined; }).join('\n');
 
@@ -849,7 +913,18 @@
     w.bp('TestPlan.serialize_threadgroups', false);
     w.open('<elementProp name="TestPlan.user_defined_variables" elementType="Arguments" ' +
       'guiclass="ArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">');
-    w.line('<collectionProp name="Arguments.arguments"/>');
+    if (cfg.auth.kind === 'static') {
+      // The pasted credential, read by the header as ${__P(token,${sduiPastedToken})}.
+      w.open('<collectionProp name="Arguments.arguments">');
+      w.open('<elementProp name="sduiPastedToken" elementType="Argument">');
+      w.sp('Argument.name', 'sduiPastedToken');
+      w.sp('Argument.value', cfg.auth.value || 'PASTE_YOUR_TOKEN');
+      w.sp('Argument.metadata', '=');
+      w.close('</elementProp>');
+      w.close('</collectionProp>');
+    } else {
+      w.line('<collectionProp name="Arguments.arguments"/>');
+    }
     w.close('</elementProp>');
     w.sp('TestPlan.user_define_classpath', '');
     w.close('</TestPlan>');
@@ -868,10 +943,7 @@
     w.close('</ConfigTestElement>');
     w.leaf();
 
-    var planHeaders = [{ name: 'Accept', value: 'application/json' }];
-    var ah = authHeader(cfg);
-    if (ah) planHeaders.push(ah);
-    headerManager(w, planHeaders, 'Headers sent with every request');
+    headerManager(w, [{ name: 'Accept', value: 'application/json' }], 'Headers sent with every request');
 
     if (cfg.cookies) {
       el(w, 'CookieManager', 'CookiePanel', 'CookieManager', 'HTTP Cookie Manager', true);
@@ -889,14 +961,14 @@
     if (cfg.mode === 'spike') {
       threadGroup(w, cfg, {
         name: 'Spike — ' + cfg.spike.burst + ' at once x ' + cfg.spike.bursts,
-        threads: String(cfg.spike.burst), loops: String(cfg.spike.bursts),
+        threads: String(whole(cfg.spike.burst, 1)), loops: String(whole(cfg.spike.bursts, 1)),
         ramp: '1', scheduler: false, duration: '', delay: '0', rpm: 0
       });
     } else if (cfg.mode === 'quota') {
       threadGroup(w, cfg, {
         name: 'Quota — ' + cfg.quota.rpm + ' req/min for ' + forHowLong(cfg.quota.minutes),
-        threads: '${__P(users,' + cfg.quota.users + ')}', loops: '-1',
-        ramp: String(Math.max(1, cfg.quota.rampup)), scheduler: true,
+        threads: '${__P(users,' + whole(cfg.quota.users, 1) + ')}', loops: '-1',
+        ramp: String(whole(cfg.quota.rampup, 1)), scheduler: true,
         duration: '${__P(duration,' + Math.round(cfg.quota.minutes * 60) + ')}',
         delay: '0', rpm: cfg.quota.rpm
       });
@@ -906,7 +978,7 @@
       rampSteps(cfg).forEach(function (s) {
         threadGroup(w, cfg, {
           name: 'Step ' + s.index + ' — ' + s.rpm + ' req/min',
-          threads: String(cfg.ramp.users), loops: '-1',
+          threads: String(whole(cfg.ramp.users, 1)), loops: '-1',
           ramp: '1', scheduler: true, duration: String(s.seconds),
           delay: String(s.delay), rpm: s.rpm
         });
@@ -1047,12 +1119,17 @@
 
     function loginDefaults(entry) {
       var body = entry ? bodyFor(doc, entry.op.requestBody) : null;
+      // The token call is sent either as JSON or as a urlencoded form — the
+      // only two the dropdown offers. A form-ish body (multipart included) is
+      // sent urlencoded; anything else as JSON, so the dropdown never shows
+      // one type while the plan sends another.
+      var form = !!body && /x-www-form-urlencoded|multipart\/form-data/.test(body.contentType);
       return {
         source: entry ? entry.id : 'custom',
         url: entry ? entry.path : '/oauth/token',
         method: entry ? entry.method.toUpperCase() : 'POST',
-        contentType: (body && body.contentType) || 'application/json',
-        body: (body && body.text) ||
+        contentType: form ? 'application/x-www-form-urlencoded' : 'application/json',
+        body: (body && body.text && (form ? asForm(body.text) : body.text)) ||
           '{\n  "client_id": "",\n  "client_secret": "",\n  "grant_type": "client_credentials"\n}',
         jsonPath: '$.access_token'
       };
@@ -1137,7 +1214,10 @@
     function problem() {
       if (!cfg.target) return 'Enter the base URL of the API you want to test.';
       if (!activeRequests(cfg).length) return 'Tick at least one request.';
+      var badCustom = activeRequests(cfg).filter(function (r) { return r.custom && !absUrl(r.url); })[0];
+      if (badCustom) return 'A request from another API needs a full http(s):// URL.';
       if (cfg.auth.kind === 'login' && !cfg.auth.login.url) return 'The token endpoint needs a URL.';
+      if (cfg.auth.kind === 'login' && !cfg.auth.login.jsonPath) return 'Say where the token is in the response (a JSON path such as $.access_token).';
       if (cfg.auth.kind === 'csv' && !cfg.auth.csv.file) return 'Name the CSV file the credentials come from.';
       return '';
     }
@@ -1298,8 +1378,8 @@
         var bursts = field(g2, 'How many bursts', numberBox(cfg.spike.bursts, 1));
         var gap = field(g2, 'Seconds between bursts', numberBox(cfg.spike.gap, 0),
           'Long enough for the window to reset, if you want each burst judged on its own.');
-        burst.addEventListener('input', function () { cfg.spike.burst = num(burst.value, 1); refreshSummary(); });
-        bursts.addEventListener('input', function () { cfg.spike.bursts = num(bursts.value, 1); refreshSummary(); });
+        burst.addEventListener('input', function () { cfg.spike.burst = whole(burst.value, 1); refreshSummary(); });
+        bursts.addEventListener('input', function () { cfg.spike.bursts = whole(bursts.value, 1); refreshSummary(); });
         gap.addEventListener('input', function () { cfg.spike.gap = num(gap.value, 0); refreshSummary(); });
       } else if (cfg.mode === 'quota') {
         var rpm = field(g2, 'Requests per minute', numberBox(cfg.quota.rpm, 1),
@@ -1312,8 +1392,8 @@
           'Users join over this many seconds instead of all at once.');
         rpm.addEventListener('input', function () { cfg.quota.rpm = num(rpm.value, 1); refreshSummary(); });
         mins.addEventListener('input', function () { cfg.quota.minutes = num(mins.value, 0.1); refreshSummary(); });
-        vu.addEventListener('input', function () { cfg.quota.users = num(vu.value, 1); refreshSummary(); });
-        ramp.addEventListener('input', function () { cfg.quota.rampup = num(ramp.value, 1); });
+        vu.addEventListener('input', function () { cfg.quota.users = whole(vu.value, 1); refreshSummary(); });
+        ramp.addEventListener('input', function () { cfg.quota.rampup = whole(ramp.value, 1); });
       } else {
         var start = field(g2, 'Start at (req/min)', numberBox(cfg.ramp.startRpm, 1));
         var stepBy = field(g2, 'Add per step (req/min)', numberBox(cfg.ramp.stepRpm, 1));
@@ -1326,7 +1406,7 @@
         stepBy.addEventListener('input', function () { cfg.ramp.stepRpm = num(stepBy.value, 0); refreshSummary(); });
         steps.addEventListener('input', function () { cfg.ramp.steps = Math.round(num(steps.value, 1)); refreshSummary(); });
         secs.addEventListener('input', function () { cfg.ramp.stepSeconds = Math.round(num(secs.value, 5)); refreshSummary(); });
-        ru.addEventListener('input', function () { cfg.ramp.users = num(ru.value, 1); refreshSummary(); });
+        ru.addEventListener('input', function () { cfg.ramp.users = whole(ru.value, 1); refreshSummary(); });
       }
       if (cfg.mode !== 'spike') {
         var g2b = grid(s2);
@@ -1438,7 +1518,7 @@
           lg.body = /x-www-form-urlencoded/.test(lg.contentType) ? asForm(lg.body) : asJson(lg.body);
           render();
         });
-        lj.addEventListener('input', function () { lg.jsonPath = lj.value.trim(); });
+        lj.addEventListener('input', function () { lg.jsonPath = lj.value.trim(); refreshSummary(); });
         var lta = document.createElement('textarea');
         lta.rows = 4;
         lta.spellcheck = false;

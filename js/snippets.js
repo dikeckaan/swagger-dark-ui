@@ -62,12 +62,44 @@
     return -1;
   }
 
+  /* Index of the colon ending a mapping key on this line, or -1. A plain
+     key's colon must be followed by whitespace or end of line, so path keys
+     like "/v1/users:batchGet:" split at the right place; quoted keys end at
+     their closing quote. */
+  function keyColon(line) {
+    var i = indentOf(line);
+    var q = line.charAt(i);
+    if (q === '"' || q === "'") {
+      for (var j = i + 1; j < line.length; j++) {
+        var c = line.charAt(j);
+        if (q === '"' && c === '\\') { j++; continue; }
+        if (c !== q) continue;
+        if (q === "'" && line.charAt(j + 1) === "'") { j++; continue; } // '' escape
+        var m = line.slice(j + 1).match(/^\s*:/);
+        return m ? j + m[0].length : -1;
+      }
+      return -1;
+    }
+    var p = /:(?=\s|$)/.exec(line.slice(i));
+    return p ? i + p.index : -1;
+  }
+
+  /* The key text before keyColon(), unquoted. */
+  function keyName(line, colon) {
+    var raw = line.slice(indentOf(line), colon).trim();
+    if (/^".*"$/.test(raw)) {
+      try { return JSON.parse(raw); } catch (e) { return raw.slice(1, -1); }
+    }
+    if (/^'.*'$/.test(raw)) return raw.slice(1, -1).replace(/''/g, "'");
+    return raw;
+  }
+
   /* Classify what follows "key:" on a section line. Block-style sections can
      take appended children; empty flow values ({} / []) can be cleared to
      make room; anything else means the section can't be extended by lines. */
   function sectionValue(line) {
-    var m = line.match(/:\s*(.*)$/);
-    var rest = m ? m[1].trim() : '';
+    var colon = keyColon(line);
+    var rest = colon === -1 ? '' : line.slice(colon + 1).trim();
     if (!rest || rest.charAt(0) === '#') return 'block';
     if (/^\{\s*\}\s*(#.*)?$/.test(rest) || /^\[\s*\]\s*(#.*)?$/.test(rest)) return 'emptyFlow';
     return 'flow';
@@ -152,11 +184,11 @@
       var ind = indentOf(lines[i]);
       if (want === -1) want = ind;
       if (ind !== want) continue;
-      var m = lines[i].slice(ind).match(/^["']?(.+?)["']?\s*:/);
-      if (!m) continue;
+      var colon = keyColon(lines[i]);
+      if (colon === -1) continue;
       var itemEnd = blockEnd(lines, i + 1, ind);
       if (cursorLine >= i && cursorLine < itemEnd) {
-        return { name: m[1], line: i, end: itemEnd, indent: ind };
+        return { name: keyName(lines[i], colon), line: i, end: itemEnd, indent: ind };
       }
     }
     return null;
@@ -626,7 +658,9 @@
       if (line === -1) return;
       var end = blockEnd(lines, line + 1, indentOf(lines[line]));
       if (cursorLine >= line && cursorLine < end && (!best || line > best.line)) {
-        best = { line: line, end: end, node: t.node };
+        // Parameters and request bodies are requests; only "responses" is not.
+        best = { line: line, end: end, node: t.node,
+          side: t.path.indexOf('responses') !== -1 ? 'response' : 'request' };
       }
     });
     if (!best) {
@@ -636,7 +670,7 @@
       return { error: 'this block already has an example' };
     }
     if (!best.node.schema) return { error: 'no "schema" here to derive an example from' };
-    var value = SduiMock.exampleFromSchema(best.node.schema, doc);
+    var value = SduiMock.exampleFromSchema(best.node.schema, doc, best.side);
     if (value === undefined) {
       return { error: 'could not derive an example from this schema (add "type" or "properties")' };
     }

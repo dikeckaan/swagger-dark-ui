@@ -27,12 +27,31 @@
   function exampleFor(doc, schema) {
     if (!schema) return undefined;
     if (window.SduiMock && SduiMock.exampleFromSchema) {
-      return SduiMock.exampleFromSchema(schema, doc);
+      // Every caller builds a request (bodies, parameters), not a response.
+      return SduiMock.exampleFromSchema(schema, doc, 'request');
     }
     return undefined;
   }
 
   /* ----- Postman Collection v2.1 ----- */
+
+  /* A parameter or form value as text: objects and arrays as JSON rather
+     than "[object Object]". */
+  function asText(v) {
+    if (v === undefined || v === null) return '';
+    return typeof v === 'object' ? JSON.stringify(v) : String(v);
+  }
+
+  /* Without a variable scope, credentials are left blank for manual input
+     in Postman instead of pointing at variables that do not exist. */
+  function scrubAuth(auth, scope) {
+    if (scope !== 'none') return auth;
+    if (auth.type === 'bearer') auth.bearer[0].value = '';
+    if (auth.type === 'apikey') auth.apikey.forEach(function (entry) {
+      if (entry.key === 'value') entry.value = '';
+    });
+    return auth;
+  }
 
   function postmanAuth(doc) {
     var req = Array.isArray(doc.security) && doc.security.length ? doc.security[0] : null;
@@ -79,7 +98,7 @@
       var props = (schema && schema.properties) || {};
       Object.keys(props).forEach(function (k) {
         var v = exampleFor(doc, props[k]);
-        fields.push({ key: k, value: v === undefined ? '' : String(v), type: 'text' });
+        fields.push({ key: k, value: asText(v), type: 'text' });
       });
       return { mode: 'urlencoded', urlencoded: fields };
     }
@@ -90,13 +109,16 @@
         var prop = deref(doc, mprops[k]) || {};
         formdata.push(prop.format === 'binary'
           ? { key: k, type: 'file', src: [] }
-          : { key: k, value: String(exampleFor(doc, prop) || ''), type: 'text' });
+          : { key: k, value: asText(exampleFor(doc, prop)), type: 'text' });
       });
       return { mode: 'formdata', formdata: formdata };
     }
     return {
       mode: 'raw',
-      raw: example === undefined ? '{}' : JSON.stringify(example, null, 2),
+      // A text body (text/plain, XML…) given as a string is sent as written,
+      // not wrapped in JSON quotes.
+      raw: example === undefined ? (jsonMime ? '{}' : '')
+        : (!jsonMime && typeof example === 'string' ? example : JSON.stringify(example, null, 2)),
       options: { raw: { language: jsonMime ? 'json' : 'text' } }
     };
   }
@@ -111,15 +133,16 @@
     var variables = [];
     params.forEach(function (p) {
       var value = p.example !== undefined ? p.example : exampleFor(doc, p.schema);
-      var str = value === undefined ? '' : String(value);
+      var str = asText(value);
       if (p.in === 'header') headers.push({ key: p.name, value: str, description: p.description || undefined });
       if (p.in === 'query') query.push({ key: p.name, value: str, description: p.description || undefined, disabled: p.required !== true });
       if (p.in === 'path') variables.push({ key: p.name, value: str, description: p.description || undefined });
     });
 
+    // Every placeholder becomes a Postman path variable, also when one
+    // segment holds two ("/files/{name}.{ext}").
     var segments = pathName.split('/').filter(Boolean).map(function (seg) {
-      var m = seg.match(/^\{(.+)\}$/);
-      return m ? ':' + m[1] : seg;
+      return seg.replace(/\{([^}]+)\}/g, ':$1');
     });
 
     var prefix = baseUrl || '{{baseUrl}}';
@@ -215,14 +238,16 @@
   function parseResponsePath(path) {
     // Accept dotted keys and numeric/quoted brackets, not executable expressions.
     var parts = [];
-    var input = String(path || '').trim().replace(/^\$\.?/, '');
+    // "$" alone or "$." / "$[" is the JSONPath root; "$token" is a field name.
+    var input = String(path || '').trim().replace(/^\$(?:\.|(?=\[)|$)/, '');
     var token = /(?:^|\.)([a-zA-Z_$][\w$]*)|\[(\d+|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\]/g;
     var match, end = 0;
     while ((match = token.exec(input))) {
       if (match.index !== end) throw new Error('Invalid response field path');
       parts.push(match[1] !== undefined ? match[1]
         : /^\d+$/.test(match[2]) ? Number(match[2])
-          : match[2][0] === '"' ? JSON.parse(match[2]) : match[2].slice(1, -1));
+          : match[2][0] === '"' ? JSON.parse(match[2])
+            : match[2].slice(1, -1).replace(/\\(.)/g, '$1'));
       end = token.lastIndex;
     }
     if (!parts.length || end !== input.length) throw new Error('Enter a response field like data.accessToken');
@@ -256,8 +281,10 @@
     }
     var server = Array.isArray(doc.servers) && doc.servers[0] && doc.servers[0].url
       ? doc.servers[0].url.replace(/\/$/, '') : 'http://localhost';
+    var usedAuth = []; // auth types referenced anywhere, for their variables
     var folders = {}; // tag -> items
     var rootItems = [];
+    var captureItem = null; // the item whose response carries the token
 
     Object.keys(doc.paths).forEach(function (pathName) {
       var item = doc.paths[pathName];
@@ -268,6 +295,20 @@
         if (!isObj(op)) return;
         var reqItem = postmanRequest(doc, pathName, method, op, shared, scope === 'none' ? server : null);
         if (scope === 'none') reqItem.request.url = reqItem.request.url.raw;
+        // Operation-level security overrides the document's: "security: []"
+        // is a public endpoint and must not inherit the collection's token.
+        if (Array.isArray(op.security)) {
+          var opAuth = op.security.length
+            ? postmanAuth({ security: op.security, components: doc.components }) : null;
+          reqItem.request.auth = opAuth ? scrubAuth(opAuth, scope) : { type: 'noauth' };
+          if (opAuth) usedAuth.push(opAuth.type);
+        }
+        // Matched on the operation itself: rebuilding it from the Postman URL
+        // loses "users:batchGet" (read as a variable) and trailing slashes.
+        if (options.captureToken && !captureItem &&
+            method.toUpperCase() + ' ' + pathName === options.captureRequest) {
+          captureItem = reqItem;
+        }
         var tag = Array.isArray(op.tags) && op.tags.length ? String(op.tags[0]) : null;
         if (tag) {
           (folders[tag] = folders[tag] || []).push(reqItem);
@@ -292,42 +333,25 @@
     };
     var auth = postmanAuth(doc);
     if (auth) {
-      // Without a variable scope, leave credentials blank for manual input in Postman.
-      if (scope === 'none' && auth.type === 'bearer') auth.bearer[0].value = '';
-      if (scope === 'none' && auth.type === 'apikey') auth.apikey.forEach(function (entry) {
-        if (entry.key === 'value') entry.value = '';
-      });
-      collection.auth = auth;
+      collection.auth = scrubAuth(auth, scope);
+      usedAuth.push(auth.type);
     }
     if (scope === 'collection') {
-      if (auth && auth.type === 'bearer') collection.variable.push({ key: 'bearerToken', value: '', type: 'string' });
-      if (auth && auth.type === 'apikey') collection.variable.push({ key: 'apiKey', value: '', type: 'string' });
+      if (usedAuth.indexOf('bearer') !== -1) collection.variable.push({ key: 'bearerToken', value: '', type: 'string' });
+      if (usedAuth.indexOf('apikey') !== -1) collection.variable.push({ key: 'apiKey', value: '', type: 'string' });
       if (options.captureToken && !collection.variable.some(function (v) { return v.key === options.variableName; })) {
         collection.variable.push({ key: options.variableName, value: '', type: 'string' });
       }
     }
     if (options.captureToken) {
-      var found = false;
-      function attach(items) {
-        items.forEach(function (item) {
-          if (item.item) return attach(item.item);
-          var raw = item.request && item.request.url && item.request.url.raw || '';
-          var path = raw.split('?')[0].replace(/^\{\{baseUrl\}\}/, '')
-            .replace(/:([^/]+)/g, '{$1}');
-          var id = item.request.method + ' ' + (path || '/');
-          if (id !== options.captureRequest || found) return;
-          item.event = [{
-            listen: 'test',
-            script: {
-              type: 'text/javascript',
-              exec: tokenCaptureScript(options.variableName || 'bearerToken', options.responsePath, scope).split('\n')
-            }
-          }];
-          found = true;
-        });
-      }
-      attach(collection.item);
-      if (!found) throw new Error('The selected token API could not be found');
+      if (!captureItem) throw new Error('The selected token API could not be found');
+      captureItem.event = [{
+        listen: 'test',
+        script: {
+          type: 'text/javascript',
+          exec: tokenCaptureScript(options.variableName || 'bearerToken', options.responsePath, scope).split('\n')
+        }
+      }];
     }
     return collection;
   }

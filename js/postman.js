@@ -163,7 +163,8 @@
         props[f.key] = f.type === 'file'
           ? { type: 'string', format: 'binary' }
           : { type: 'string', example: f.value || undefined, description: descriptionText(f.description) };
-        required.push(f.key);
+        // repeated keys (multi-value fields) must not repeat in `required`
+        if (required.indexOf(f.key) === -1) required.push(f.key);
       });
       var mt = body.mode === 'formdata' ? 'multipart/form-data' : 'application/x-www-form-urlencoded';
       var content = {};
@@ -242,13 +243,37 @@
     return responses;
   }
 
+  /* v2.0 collections may give info.version as {major, minor, patch} with no
+     `string`; OpenAPI needs a plain string. */
+  function versionText(v) {
+    if (v === undefined || v === null || v === '') return undefined;
+    if (typeof v !== 'object') return String(v);
+    if (v.string) return String(v.string);
+    if (v.major === undefined) return undefined;
+    return [v.major, v.minor || 0, v.patch || 0].join('.') + (v.identifier ? '-' + v.identifier : '');
+  }
+
+  /* Auth that actually says something — absent or `inherit` defers to the
+     parent folder / collection. */
+  function hasOwnAuth(auth) {
+    return !!(auth && auth.type && auth.type !== 'inherit');
+  }
+
+  /* A raw Authorization header: its scheme word decides the mapping. */
+  function headerToScheme(value) {
+    var v = String(value === undefined || value === null ? '' : value).trim();
+    if (/^basic\s/i.test(v)) return authToScheme({ type: 'basic' });
+    if (!v || /^bearer(\s|$)/i.test(v) || /^\{\{[^}]+\}\}$/.test(v)) return authToScheme({ type: 'bearer' });
+    // Some other scheme word (Token, Digest…) — document it as an opaque header key.
+    return { name: 'AuthorizationHeader', scheme: { type: 'apiKey', name: 'Authorization', in: 'header' } };
+  }
+
   function convert(collection) {
     var oas = {
       openapi: '3.0.3',
       info: {
         title: (collection.info && collection.info.name) || 'Imported Postman Collection',
-        version: (collection.info && collection.info.version &&
-          (collection.info.version.string || collection.info.version)) || '1.0.0',
+        version: versionText(collection.info && collection.info.version) || '1.0.0',
         description: descriptionText(collection.info && collection.info.description)
       },
       servers: [],
@@ -270,7 +295,7 @@
 
     var usedOperationIds = {};
 
-    function addRequest(item, tag) {
+    function addRequest(item, tag, inheritedAuth) {
       var request = item.request;
       if (typeof request === 'string') request = { url: request, method: 'GET' };
       if (!request) return;
@@ -284,14 +309,17 @@
       };
       if (tag) op.tags = [tag];
 
-      var opId = slug(item.name);
-      if (usedOperationIds[opId]) opId += '-' + (++usedOperationIds[opId]);
-      else usedOperationIds[opId] = 1;
+      // Loop: a generated "a-2" may itself collide with an item named "a-2".
+      var baseId = slug(item.name);
+      var opId = baseId;
+      for (var n = 2; usedOperationIds[opId]; n++) opId = baseId + '-' + n;
+      usedOperationIds[opId] = true;
       op.operationId = opId;
 
       var params = [];
       parsedUrl.variables.forEach(function (v) {
-        if (!v || !v.key) return;
+        // a variable missing from the path template would be an orphan path param
+        if (!v || !v.key || parsedUrl.path.indexOf('{' + v.key + '}') === -1) return;
         params.push({
           name: v.key, in: 'path', required: true,
           description: descriptionText(v.description),
@@ -313,7 +341,7 @@
           schema: { type: 'string', example: q.value || undefined }
         });
       });
-      var sawAuthorizationHeader = false;
+      var authorizationHeader = null;
       (request.header || []).forEach(function (h) {
         if (!h || !h.key || h.disabled) return;
         // OpenAPI ignores header parameters named Content-Type, Accept and
@@ -323,7 +351,7 @@
         // Authorization header still becomes a bearer security scheme).
         if (/^(content-type|accept)$/i.test(h.key)) return;
         if (/^authorization$/i.test(h.key)) {
-          sawAuthorizationHeader = true;
+          authorizationHeader = h.value;
           return;
         }
         params.push({
@@ -338,24 +366,30 @@
       if (requestBody) op.requestBody = requestBody;
 
       // Precedence mirrors Postman: the request's own auth wins, an explicit
-      // raw Authorization header beats inherited collection auth.
-      var auth = authToScheme(request.auth);
-      if (!auth && sawAuthorizationHeader) {
-        auth = { name: 'BearerAuth', scheme: { type: 'http', scheme: 'bearer' } };
-      }
-      if (!auth) auth = collectionAuth;
+      // raw Authorization header beats inherited auth, and inherited auth is
+      // the nearest folder's (else the collection's). `noauth` anywhere in
+      // that chain means "no auth" — emitted as `security: []` so it is not
+      // read as inheriting the collection's scheme.
+      var ownAuth = hasOwnAuth(request.auth) ? request.auth : null;
+      var effective = ownAuth || (hasOwnAuth(inheritedAuth) ? inheritedAuth : null);
+      var auth = null;
+      if (ownAuth && ownAuth.type !== 'noauth') auth = authToScheme(ownAuth);
+      if (!auth && authorizationHeader !== null) auth = headerToScheme(authorizationHeader);
+      if (!auth && !ownAuth && effective) auth = authToScheme(effective);
       if (auth) {
         oas.components.securitySchemes[auth.name] = auth.scheme;
         var sec = {};
         sec[auth.name] = [];
         op.security = [sec];
+      } else if (effective && effective.type === 'noauth') {
+        op.security = [];
       }
 
       if (!oas.paths[parsedUrl.path]) oas.paths[parsedUrl.path] = {};
       oas.paths[parsedUrl.path][method] = op;
     }
 
-    function walk(items, tag) {
+    function walk(items, tag, inheritedAuth) {
       (items || []).forEach(function (item) {
         if (!item) return;
         if (Array.isArray(item.item)) {
@@ -363,13 +397,13 @@
           if (!tag && item.name && !oas.tags.some(function (t) { return t.name === item.name; })) {
             oas.tags.push({ name: item.name, description: descriptionText(item.description) });
           }
-          walk(item.item, childTag);
+          walk(item.item, childTag, hasOwnAuth(item.auth) ? item.auth : inheritedAuth);
         } else if (item.request) {
-          addRequest(item, tag);
+          addRequest(item, tag, inheritedAuth);
         }
       });
     }
-    walk(collection.item, null);
+    walk(collection.item, null, collection.auth);
 
     if (!oas.tags.length) delete oas.tags;
     if (!Object.keys(oas.components.securitySchemes).length) delete oas.components;

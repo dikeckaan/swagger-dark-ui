@@ -68,3 +68,36 @@ test('no-environment mode rejects token capture', () => {
   assert.throws(() => api.toPostman(doc, { ...capture, environmentSource: 'none' }),
     /requires collection variables or an external environment/);
 });
+
+test('token capture finds operations whose path has a colon or trailing slash', () => {
+  const d = { ...doc, paths: { '/v1/users:batchGet': { post: { summary: 'Batch' } }, '/login/': { post: {} } } };
+  for (const id of ['POST /v1/users:batchGet', 'POST /login/']) {
+    const c = api.toPostman(d, { ...capture, captureRequest: id, environmentSource: 'collection' });
+    assert.ok(JSON.stringify(c).includes('pm.collectionVariables.set'), id);
+  }
+});
+
+test('operation-level security overrides the collection auth', () => {
+  const d = { ...doc, paths: { '/public': { get: { security: [] } }, '/private': { get: {} } } };
+  const c = api.toPostman(d, { environmentSource: 'collection' });
+  const byName = Object.fromEntries(c.item.map(i => [i.request.url.raw, i.request]));
+  assert.equal(byName['{{baseUrl}}/public'].auth.type, 'noauth');
+  assert.equal(byName['{{baseUrl}}/private'].auth, undefined);
+});
+
+test('response paths keep "$" field names and unescape quoted brackets', () => {
+  assert.deepEqual(Array.from(api.parseResponsePath('$token')), ['$token']);
+  assert.deepEqual(Array.from(api.parseResponsePath('$.data.token')), ['data', 'token']);
+  assert.deepEqual(Array.from(api.parseResponsePath("$['it\\'s']")), ["it's"]);
+});
+
+test('object parameter examples and text bodies are exported as written', () => {
+  const d = { ...doc, paths: { '/f/{a}.{b}': { post: {
+    parameters: [{ name: 'filter', in: 'query', required: true, example: { x: 1 } }],
+    requestBody: { content: { 'text/plain': { example: 'hello' } } }
+  } } } };
+  const r = api.toPostman(d, { environmentSource: 'collection' }).item[0].request;
+  assert.equal(r.url.query[0].value, '{"x":1}');
+  assert.equal(r.body.raw, 'hello');
+  assert.deepEqual(Array.from(r.url.path), ['f', ':a.:b']);
+});

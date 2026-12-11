@@ -7,7 +7,7 @@
    straight to the network. */
 'use strict';
 
-var CACHE = 'sdui-v3'; // bumped: OASForge rebrand
+var CACHE = 'sdui-v4'; // bumped: js/jmeter.js joined the shell
 
 var SHELL = [
   './',
@@ -26,6 +26,7 @@ var SHELL = [
   './js/convert20.js',
   './js/history.js',
   './js/export.js',
+  './js/jmeter.js',
   './js/mock.js',
   './js/postman.js',
   './vendor/swagger-ui.css',
@@ -39,6 +40,7 @@ var SHELL = [
   './vendor/js-yaml.min.js',
   './vendor/lz-string.min.js',
   './specs/demo-api.yaml',
+  './icons/icon-180.png',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-maskable-512.png'
@@ -74,12 +76,21 @@ self.addEventListener('fetch', function (event) {
 
   event.respondWith(
     caches.open(CACHE).then(function (cache) {
-      return cache.match(request).then(function (cached) {
+      // The app rewrites its address to ?spec=…, and share links carry one
+      // too: a page load is the app shell whatever its query, so a navigation
+      // falls back to the precached index.html instead of failing offline.
+      var navigate = request.mode === 'navigate';
+      var lookup = cache.match(request).then(function (hit) {
+        return hit || (navigate ? cache.match('./index.html') : undefined);
+      });
+      return lookup.then(function (cached) {
         var refresh = fetch(request).then(function (response) {
           if (response && response.ok) cache.put(request, response.clone());
           return response;
         }).catch(function () {
-          return cached; // offline and not cached before: fail like the network
+          // Offline and not cached before: fail like the network would —
+          // respondWith() needs a Response, never undefined.
+          return cached || Response.error();
         });
         return cached || refresh;
       });

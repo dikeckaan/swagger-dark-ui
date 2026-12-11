@@ -46,6 +46,11 @@
     }
   }
 
+  /* Which side of the wire an example is for: a response leaves out
+     writeOnly properties (a password), a request leaves out readOnly ones
+     (a server-assigned id). */
+  var direction = 'response';
+
   function exampleFromSchema(schema, depth, seen) {
     schema = resolveRef(schema);
     if (!schema || depth > MAX_DEPTH || seen.indexOf(schema) !== -1) return undefined;
@@ -67,6 +72,15 @@
           Object.keys(v).forEach(function (k) { merged[k] = v[k]; });
         }
       });
+      // Properties declared next to allOf belong to the same object.
+      if (schema.properties) {
+        var rest = {};
+        Object.keys(schema).forEach(function (k) { if (k !== 'allOf') rest[k] = schema[k]; });
+        var own = exampleFromSchema(rest, depth + 1, seen);
+        if (own && typeof own === 'object' && !Array.isArray(own)) {
+          Object.keys(own).forEach(function (k) { merged[k] = own[k]; });
+        }
+      }
       return merged;
     }
     if (schema.oneOf && schema.oneOf.length) return exampleFromSchema(schema.oneOf[0], depth + 1, seen);
@@ -84,7 +98,7 @@
         var props = schema.properties || {};
         Object.keys(props).forEach(function (key) {
           var propSchema = resolveRef(props[key]);
-          if (propSchema && propSchema.writeOnly) return;
+          if (propSchema && (direction === 'request' ? propSchema.readOnly : propSchema.writeOnly)) return;
           var v = exampleFromSchema(propSchema, depth + 1, seen);
           if (v !== undefined) obj[key] = v;
         });
@@ -106,14 +120,20 @@
 
   function matchOperation(method, pathname) {
     if (!activeSpec || !activeSpec.paths) return null;
-    var paths = Object.keys(activeSpec.paths);
+    // Concrete paths win over templated ones ("/users/me" before
+    // "/users/{id}"), as the OpenAPI spec requires; the sort is stable, so
+    // otherwise the document order is kept.
+    var templated = function (t) { return (t.match(/\{/g) || []).length; };
+    var paths = Object.keys(activeSpec.paths).sort(function (a, b) {
+      return templated(a) - templated(b);
+    });
     for (var i = 0; i < paths.length; i++) {
       var template = paths[i];
       var pattern = '^' + template.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
         .replace(/\\\{[^}]+\\\}/g, '[^/]+') + '/?$';
       if (new RegExp(pattern).test(pathname)) {
         var item = activeSpec.paths[template];
-        var op = item[method.toLowerCase()];
+        var op = item && typeof item === 'object' ? item[method.toLowerCase()] : null;
         if (op) return { op: op, template: template };
       }
     }
@@ -128,6 +148,15 @@
     if (success.length) return success[0];
     if (responses['default']) return 'default';
     return null;
+  }
+
+  /* A response key as an HTTP status: "default" and anything a Response
+     cannot carry become 200, a range ("2XX") its first code. */
+  function statusNumber(key) {
+    if (!key || key === 'default') return 200;
+    var range = /^([1-5])XX$/i.exec(key);
+    var n = range ? parseInt(range[1], 10) * 100 : parseInt(key, 10);
+    return n >= 200 && n <= 599 ? n : 200;
   }
 
   /* ----- response body construction ----- */
@@ -330,11 +359,26 @@
 
   /* Returns a Response when the stateful CRUD heuristics apply, else null
      (caller falls back to the example/echo behavior). */
+  /* A collection is only treated as one when the document also has an item
+     route under it ("/users" + "/users/{id}"); otherwise a POST such as
+     "/auth/login" is an ordinary operation and answers with its example. */
+  function hasItemRoute(template) {
+    var prefix = template.replace(/\/$/, '') + '/{';
+    return Object.keys((activeSpec && activeSpec.paths) || {}).some(function (p) {
+      return p.indexOf(prefix) === 0 && /^\{[^}\/]+\}$/.test(p.slice(prefix.length - 1));
+    });
+  }
+
   function statefulResponse(method, match, urlObj, body) {
     var route = collectionOf(match.template);
     var op = match.op;
+    // Stored data is keyed by the concrete URL, so "/users/1/posts" and
+    // "/users/2/posts" are separate collections.
+    var concrete = urlObj.pathname.replace(/\/+$/, '') || '/';
+    route.collection = route.isItem ? (concrete.replace(/\/[^/]*$/, '') || '/') : concrete;
 
     if (!route.isItem) {
+      if (!hasItemRoute(match.template)) return null;
       if (method === 'POST') {
         var payload = parseJsonBody(body);
         if (!payload) return null;
@@ -348,7 +392,7 @@
         if (!bucket.byId[id]) bucket.order.push(id);
         bucket.byId[id] = item;
         var statusKey = pickStatus(op, null);
-        return jsonResponse(statusKey && statusKey !== 'default' ? parseInt(statusKey, 10) : 201, item);
+        return jsonResponse(statusKey && statusKey !== 'default' ? statusNumber(statusKey) : 201, item);
       }
       if (method === 'GET') {
         var listBucket = bucketFor(route.collection, false);
@@ -433,7 +477,7 @@
 
     var statusKey = pickStatus(match.op, forced);
     var response = statusKey ? resolveRef(match.op.responses[statusKey]) : {};
-    var status = (!statusKey || statusKey === 'default') ? 200 : parseInt(statusKey, 10);
+    var status = statusNumber(statusKey);
 
     var headers = headersFromResponse(response);
     if (status === 204 || status === 304 || method === 'HEAD') {
@@ -448,6 +492,16 @@
     headers['Content-Type'] = 'application/json';
     return new Response(echoBody(method, urlObj, requestHeaders, init && init.body),
       { status: status, headers: headers });
+  }
+
+  /* An exception inside the timer would leave the promise pending forever
+     and "Try it out" spinning; answer with a 500 instead. */
+  function safeHandle(url, init) {
+    try {
+      return handleMockRequest(url, init);
+    } catch (err) {
+      return jsonResponse(500, { error: 'The in-browser mock failed: ' + (err && err.message || err) });
+    }
   }
 
   /* ----- install ----- */
@@ -468,12 +522,12 @@
         return input.text().then(function (text) {
           var reqInit = { method: input.method, headers: input.headers, body: text || undefined };
           return new Promise(function (resolve) {
-            setTimeout(function () { resolve(handleMockRequest(url, reqInit)); }, delayFor(reqInit));
+            setTimeout(function () { resolve(safeHandle(url, reqInit)); }, delayFor(reqInit));
           });
         });
       }
       return new Promise(function (resolve) {
-        setTimeout(function () { resolve(handleMockRequest(url, init)); }, delayFor(init));
+        setTimeout(function () { resolve(safeHandle(url, init)); }, delayFor(init));
       });
     }
     return realFetch(input, init);
@@ -484,11 +538,13 @@
     ORIGIN: MOCK_ORIGIN,
     /* Also used by the editor's "example from schema" generator. `spec` is
        only needed to resolve $refs and does not replace the active spec. */
-    exampleFromSchema: function (schema, spec) {
+    exampleFromSchema: function (schema, spec, side) {
       var prev = activeSpec;
+      var prevSide = direction;
       if (spec) activeSpec = spec;
+      direction = side === 'request' ? 'request' : 'response';
       try { return exampleFromSchema(schema, 0, []); }
-      finally { activeSpec = prev; }
+      finally { activeSpec = prev; direction = prevSide; }
     },
     setSpec: function (spec) {
       activeSpec = spec || null;

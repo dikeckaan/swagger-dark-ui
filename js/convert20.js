@@ -32,7 +32,6 @@
   }
 
   function convertSchema(schema) {
-    if (Array.isArray(schema)) { schema.forEach(convertSchema); return schema; }
     if (!isObj(schema)) return schema;
     if (schema.type === 'file') {
       schema.type = 'string';
@@ -42,7 +41,23 @@
       schema.nullable = schema['x-nullable'];
       delete schema['x-nullable'];
     }
-    Object.keys(schema).forEach(function (k) { convertSchema(schema[k]); });
+    // 2.0 names the discriminator property; 3.0 wraps it in an object.
+    if (typeof schema.discriminator === 'string') {
+      schema.discriminator = { propertyName: schema.discriminator };
+    }
+    // Recurse only into schema-valued keywords: example/default/enum are
+    // data, and `properties` is a name → schema map (a property may well be
+    // called "type" or "x-nullable").
+    if (isObj(schema.properties)) {
+      Object.keys(schema.properties).forEach(function (k) { convertSchema(schema.properties[k]); });
+    }
+    if (Array.isArray(schema.items)) schema.items.forEach(convertSchema);
+    else convertSchema(schema.items);
+    convertSchema(schema.additionalProperties); // no-op for booleans
+    ['allOf', 'anyOf', 'oneOf'].forEach(function (k) {
+      if (Array.isArray(schema[k])) schema[k].forEach(convertSchema);
+    });
+    convertSchema(schema.not);
     return schema;
   }
 
@@ -61,11 +76,17 @@
     PARAM_SCHEMA_KEYS.forEach(function (k) {
       if (p[k] !== undefined) schema[k] = clone(p[k]);
     });
-    if (p.collectionFormat === 'multi') {
-      out.style = 'form';
-      out.explode = true;
+    if (p.in === 'query' && (p.type === 'array' || p.collectionFormat)) {
+      // 2.0 defaults to csv (?ids=a,b) but OAS3 query defaults to
+      // form + explode (?ids=a&ids=b), so the style is always spelled out.
+      // tsv has no OAS3 counterpart — comma-separated is the nearest.
+      var cf = p.collectionFormat || 'csv';
+      out.style = cf === 'ssv' ? 'spaceDelimited' : cf === 'pipes' ? 'pipeDelimited' : 'form';
+      out.explode = cf === 'multi';
     } else if (p.collectionFormat && p.collectionFormat !== 'csv') {
-      out.style = p.in === 'query' ? 'form' : 'simple';
+      // path/header: csv is already OAS3's `simple` default; other formats
+      // have no 3.0 equivalent there.
+      out.style = 'simple';
     }
     out.schema = convertSchema(schema);
     Object.keys(p).forEach(function (k) {
@@ -74,12 +95,22 @@
     return out;
   }
 
-  /* Split a 2.0 parameter list into OAS3 parameters + requestBody. */
-  function convertParams(params, consumes) {
+  /* Split a 2.0 parameter list into OAS3 parameters + requestBody.
+     resolve($ref) → the referenced 2.0 parameter (or null). */
+  function convertParams(params, consumes, resolve) {
     var out = { parameters: [], requestBody: null };
     (params || []).forEach(function (p) {
       if (!isObj(p)) return;
-      if (typeof p.$ref === 'string') { out.parameters.push(clone(p)); return; }
+      if (typeof p.$ref === 'string') {
+        var target = resolve ? resolve(p.$ref) : null;
+        // body/formData have no OAS3 parameter form — inline them into the
+        // requestBody instead of keeping a parameter $ref.
+        if (!target || (target.in !== 'body' && target.in !== 'formData')) {
+          out.parameters.push(clone(p));
+          return;
+        }
+        p = target;
+      }
       if (p.in === 'body') {
         var content = {};
         (consumes && consumes.length ? consumes : ['application/json']).forEach(function (mime) {
@@ -201,16 +232,34 @@
     var rootConsumes = doc.consumes;
     var rootProduces = doc.produces;
 
+    function resolveParam(ref) {
+      var m = /^#\/parameters\/(.+)$/.exec(ref);
+      if (!m || !isObj(doc.parameters)) return null;
+      var name = m[1].replace(/~1/g, '/').replace(/~0/g, '~');
+      return isObj(doc.parameters[name]) ? doc.parameters[name] : null;
+    }
+    function resolved(p) {
+      return isObj(p) && typeof p.$ref === 'string' ? resolveParam(p.$ref) : p;
+    }
+    function isBodyParam(p) {
+      var r = resolved(p);
+      return isObj(r) && (r.in === 'body' || r.in === 'formData');
+    }
+
     out.paths = {};
     if (isObj(doc.paths)) {
       Object.keys(doc.paths).forEach(function (p) {
         var item = doc.paths[p];
         if (!isObj(item)) { out.paths[p] = clone(item); return; }
         var newItem = {};
-        if (item.parameters) {
-          var shared = convertParams(item.parameters, rootConsumes);
+        // A shared body/formData param is illegal at path level in 3.0 — it
+        // is merged into each operation below instead.
+        var sharedBody = [];
+        if (Array.isArray(item.parameters)) {
+          sharedBody = item.parameters.filter(isBodyParam).map(resolved);
+          var shared = convertParams(item.parameters.filter(function (sp) { return !isBodyParam(sp); }),
+            rootConsumes, resolveParam);
           if (shared.parameters.length) newItem.parameters = shared.parameters;
-          // a shared body param is illegal in 3.0 — surfaced per-operation below
         }
         METHODS.forEach(function (m) {
           var op = item[m];
@@ -219,7 +268,16 @@
           ['tags', 'summary', 'description', 'externalDocs', 'operationId', 'deprecated', 'security'].forEach(function (k) {
             if (op[k] !== undefined) newOp[k] = clone(op[k]);
           });
-          var conv = convertParams(op.parameters, op.consumes || rootConsumes);
+          var opParams = Array.isArray(op.parameters) ? op.parameters : [];
+          var opHasBody = opParams.some(function (q) { var r = resolved(q); return isObj(r) && r.in === 'body'; });
+          var inherited = sharedBody.filter(function (sp) {
+            if (sp.in === 'body' && opHasBody) return false; // only one body per operation
+            return !opParams.some(function (q) {
+              var r = resolved(q);
+              return isObj(r) && r.in === sp.in && r.name === sp.name;
+            });
+          });
+          var conv = convertParams(inherited.concat(opParams), op.consumes || rootConsumes, resolveParam);
           if (conv.parameters.length) newOp.parameters = conv.parameters;
           if (conv.requestBody) newOp.requestBody = conv.requestBody;
           newOp.responses = {};
@@ -248,13 +306,21 @@
       });
     }
     if (isObj(doc.parameters)) {
+      // body/formData are not 3.0 parameters: uses were inlined into each
+      // requestBody above; a body param is also kept as a reusable
+      // components.requestBodies entry, a lone formData field is dropped.
       components.parameters = {};
       Object.keys(doc.parameters).forEach(function (n) {
         var p = doc.parameters[n];
-        components.parameters[n] = p.in === 'body' || p.in === 'formData'
-          ? clone(p) // no direct 3.0 equivalent — left for manual review
-          : convertPlainParam(p);
+        if (!isObj(p) || p.in === 'formData') return;
+        if (p.in === 'body') {
+          components.requestBodies = components.requestBodies || {};
+          components.requestBodies[n] = convertParams([p], rootConsumes).requestBody;
+          return;
+        }
+        components.parameters[n] = convertPlainParam(p);
       });
+      if (!Object.keys(components.parameters).length) delete components.parameters;
     }
     if (isObj(doc.responses)) {
       components.responses = {};

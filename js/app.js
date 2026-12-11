@@ -93,12 +93,13 @@
   var editor = null;        // CodeMirror instance, created lazily
   var renderTimer = null;
   var lastRenderedText = null;
+  var renderSeq = 0;        // bumped on every spec switch; stale fetches compare it
 
   function storageGet(key) {
     try { return localStorage.getItem(key); } catch (e) { return null; }
   }
   function storageSet(key, value) {
-    try { localStorage.setItem(key, value); } catch (e) { /* ignore */ }
+    try { localStorage.setItem(key, value); return true; } catch (e) { return false; }
   }
 
   /* ----- saved custom specs (multi-document store) ----- */
@@ -128,7 +129,20 @@
     storageSet(ACTIVE_DOC_KEY, migrated);
   }
 
-  function saveDocs() { storageSet(DOCS_KEY, JSON.stringify(docs)); }
+  /* The documents share localStorage with their version history. When the
+     quota is full the history gives way (oldest snapshots first) — losing a
+     snapshot is better than silently losing the edits themselves. */
+  function saveDocs() {
+    var payload = JSON.stringify(docs);
+    for (var attempt = 0; attempt < 6; attempt++) {
+      if (storageSet(DOCS_KEY, payload)) return true;
+      if (!window.SduiHistory || !SduiHistory.makeRoom || !SduiHistory.makeRoom()) break;
+    }
+    if (typeof setEditorStatus === 'function' && editorStatus) {
+      setEditorStatus('err', 'Browser storage is full — this change is NOT saved. Download the spec, then delete documents you no longer need.');
+    }
+    return false;
+  }
   saveDocs();
 
   function activeDocId() {
@@ -140,6 +154,7 @@
   }
 
   function addDoc(name, text) {
+    flushPendingEdit(); // pending edits belong to the doc that is active now
     var id = newDocId();
     docs[id] = { name: name, text: text, updatedAt: Date.now() };
     saveDocs();
@@ -321,9 +336,16 @@
     // requests) and to the operation search (so it can index the spec).
     window.SduiMock.setSpec(null);
     if (window.SduiOpSearch) SduiOpSearch.setSpec(null);
+    // A slow fetch must not land after the user moved on to another spec —
+    // it would hand the mock and the search the wrong document.
+    var seq = ++renderSeq;
     fetch(SPECS[specId].url)
-      .then(function (res) { return res.text(); })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.text();
+      })
       .then(function (text) {
+        if (seq !== renderSeq) return;
         var parsedSpec = jsyaml.load(text);
         if (SPECS[specId].mock) window.SduiMock.setSpec(parsedSpec);
         if (window.SduiOpSearch) SduiOpSearch.setSpec(parsedSpec);
@@ -410,6 +432,9 @@
         fixBtn.textContent = 'Fix: ' + fix.label;
         fixBtn.addEventListener('click', function (e) {
           e.stopPropagation(); // don't also jump the cursor
+          // The fix was computed for the last rendered text; with edits typed
+          // since then, applying it would replace them. Re-validate instead.
+          if (editor.getValue() !== text) { renderNow(); return; }
           var fixed = fix.apply();
           if (fixed && fixed !== text) {
             editor.setValue(fixed); // one undoable operation
@@ -459,6 +484,7 @@
   }
 
   function renderEditorContent() {
+    renderTimer = null; // nothing is pending any more
     var text = editor.getValue();
     var doc = docs[activeDocId()];
     doc.text = text;
@@ -845,8 +871,25 @@
     select.value = activeDocId();
   }
 
+  /* Edits are saved by the debounced render; anything still waiting for it
+     belongs to the current document and is written before the editor
+     changes hands (or the page goes away). */
+  function flushPendingEdit() {
+    if (!renderTimer || !editor) return;
+    clearTimeout(renderTimer);
+    renderTimer = null;
+    var doc = docs[activeDocId()];
+    if (doc && doc.text !== editor.getValue()) {
+      doc.text = editor.getValue();
+      doc.updatedAt = Date.now();
+      saveDocs();
+    }
+  }
+  window.addEventListener('pagehide', flushPendingEdit);
+
   function switchDoc(id) {
     if (!docs[id]) return;
+    flushPendingEdit();
     storageSet(ACTIVE_DOC_KEY, id);
     lastRenderedText = null;
     editor.setValue(docs[id].text); // change event persists + re-renders
@@ -931,6 +974,11 @@
       select.hidden = false;
       refreshDocSelect();
     }
+    // Pressing the button blurs the input first, and the blur would commit
+    // and hide it — so the click then reopened the field. Keep focus instead.
+    renameBtn.addEventListener('mousedown', function (e) {
+      if (!renameInput.hidden) e.preventDefault();
+    });
     renameBtn.addEventListener('click', function () {
       if (renameInput.hidden) {
         renameInput.value = docs[activeDocId()].name;
@@ -944,13 +992,20 @@
     });
     renameInput.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') commitRename();
-      if (e.key === 'Escape') { renameInput.hidden = true; select.hidden = false; }
+      if (e.key === 'Escape') {
+        // Restore the name first: hiding a focused input fires blur, and the
+        // blur handler would otherwise save what Esc meant to discard.
+        renameInput.value = docs[activeDocId()].name;
+        renameInput.hidden = true;
+        select.hidden = false;
+      }
     });
     renameInput.addEventListener('blur', commitRename);
 
     var deleteArmedUntil = 0;
     deleteBtn.addEventListener('click', function () {
       if (Date.now() < deleteArmedUntil) {
+        flushPendingEdit(); // so it cannot land in the next doc after the delete
         delete docs[activeDocId()];
         if (!Object.keys(docs).length) addDoc('My API', CUSTOM_TEMPLATE);
         saveDocs();
@@ -1034,8 +1089,13 @@
     var link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
     link.download = 'openapi.yaml';
+    // JSON stays JSON: the name follows the content.
+    link.download = /^\s*[{[]/.test(editor.getValue()) ? 'openapi.json' : 'openapi.yaml';
     link.click();
-    URL.revokeObjectURL(link.href);
+    // Revoked on the next tick: some browsers start the download
+    // asynchronously and abort it if the URL is already gone.
+    var href = link.href;
+    setTimeout(function () { URL.revokeObjectURL(href); }, 0);
   }
 
   /* ----- preview -> editor sync (click an operation/model, see its source) ----- */
@@ -1130,6 +1190,7 @@
     }
 
     var isCustom = specId === 'custom';
+    renderSeq++; // any fetch still in flight belongs to the previous spec
     editorPane.hidden = !isCustom;
     document.body.classList.toggle('editor-active', isCustom);
     layoutSwitch.hidden = !isCustom;
@@ -1142,6 +1203,9 @@
       lastRenderedText = null; // force a fresh render when entering the editor
       renderEditorContent();
     } else {
+      // A render still pending from the editor would repaint the custom spec
+      // over this one; save its text and cancel it.
+      flushPendingEdit();
       document.body.removeAttribute('data-layout');
       renderFromUrl(specId);
     }
@@ -1178,7 +1242,13 @@
         setEditorStatus('ok', 'Editable copy created — the original spec is untouched');
       })
       .catch(function (err) {
+        // The editor pane (and its status line) is hidden on this view, so
+        // the failure is shown on the button itself.
         setEditorStatus('err', 'Could not load the spec: ' + err.message);
+        editSpecBtn.title = 'Could not load the spec: ' + err.message;
+        var label = editSpecBtn.textContent;
+        editSpecBtn.textContent = 'Could not load the spec';
+        setTimeout(function () { editSpecBtn.textContent = label; editSpecBtn.title = ''; }, 3000);
       })
       .then(function () { editSpecBtn.disabled = false; });
   });
@@ -1210,7 +1280,10 @@
   }
   if (sharedText) {
     // Shared Postman collections get converted on arrival, like file imports.
-    var sharedConv = window.SduiPostman && SduiPostman.tryConvert(sharedText);
+    // A malformed collection must not stop the app from starting — the
+    // hash would make every reload fail the same way.
+    var sharedConv = null;
+    try { sharedConv = window.SduiPostman && SduiPostman.tryConvert(sharedText); } catch (e) { sharedConv = null; }
     if (sharedConv) {
       addDoc(sharedConv.name, sharedConv.yaml);
     } else {
