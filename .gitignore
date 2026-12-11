@@ -8,3 +8,6 @@ dist-pages/
 
 # Local tooling (wrangler is installed ad hoc for deploys).
 node_modules/
+
+# JMeter writes its log to the working directory.
+jmeter.log
